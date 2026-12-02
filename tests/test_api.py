@@ -1,15 +1,82 @@
+from io import BytesIO
+import sqlite3
+from zipfile import ZipFile
+
 from fastapi.testclient import TestClient
+from PIL import Image
+import pytest
 
 from drone3d.api.application import app, create_app
+from drone3d.api.state import ApplicationResultStore
+from drone3d.contracts import (
+    ChannelLayout,
+    ClockDomain,
+    ColorSpace,
+    ImageFrameMetadata,
+    ImageResolution,
+    PixelFormat,
+    Timestamp,
+    TimestampAssociation,
+    TimestampSemantics,
+)
+from drone3d.datasets.interchange import DatasetInterchangeManifest, ImageImport
 
 
 client = TestClient(app)
+
+
+def _image_package_bytes(*, image_count: int = 1, image_payload: bytes | None = None) -> bytes:
+    image_buffer = BytesIO()
+    Image.new("RGB", (2, 2), (25, 100, 220)).save(image_buffer, format="PNG")
+    payload = image_payload if image_payload is not None else image_buffer.getvalue()
+    frames = [
+        ImageFrameMetadata(
+            frame_id=f"frame-{index + 1}",
+            sequence_number=index,
+            capture_timestamp=TimestampAssociation(
+                source_timestamp=Timestamp(
+                    value_ns=1_000_000_000 + index,
+                    clock_domain=ClockDomain.DEVICE,
+                    clock_id="camera-clock",
+                    semantics=TimestampSemantics.CAPTURE,
+                )
+            ),
+            resolution=ImageResolution(width=2, height=2),
+            pixel_format=PixelFormat.RGB8,
+            color_space=ColorSpace.SRGB,
+            channel_layout=ChannelLayout.RGB,
+            camera_id="camera-1",
+        )
+        for index in range(image_count)
+    ]
+    manifest = DatasetInterchangeManifest(
+        images=tuple(
+            ImageImport(
+                metadata=frame,
+                payload_path=f"media/{frame.frame_id}.png",
+            )
+            for frame in frames
+        )
+    )
+    archive_buffer = BytesIO()
+    with ZipFile(archive_buffer, "w") as archive:
+        archive.writestr("manifest.json", manifest.model_dump_json())
+        for frame in frames:
+            archive.writestr(f"media/{frame.frame_id}.png", payload)
+    return archive_buffer.getvalue()
 
 
 def test_health_returns_http_200():
     response = client.get("/health")
 
     assert response.status_code == 200
+
+
+def test_unknown_api_route_remains_a_json_404_with_built_frontend(tmp_path):
+    response = TestClient(create_app(tmp_path / "application")).get("/api/not-a-route")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "unknown API route: /api/not-a-route"
 
 
 def test_health_returns_application_identity_and_status():
@@ -20,6 +87,18 @@ def test_health_returns_application_identity_and_status():
         "application_version": "0.1.0",
         "status": "ok",
     }
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"name": "   "},
+        {"name": "Invalid ID", "dataset_id": "../outside"},
+    ],
+)
+def test_dataset_creation_returns_validation_feedback(body):
+    response = client.post("/api/datasets", json=body)
+
+    assert response.status_code == 422
 
 
 def test_hardware_returns_http_200():
@@ -60,3 +139,215 @@ def test_application_factory_creates_independent_app():
 
     assert first_app is not second_app
     assert first_app.title == "DRONE LAB 3.0"
+
+
+def test_offline_dataset_import_quality_and_persistent_image_processing(tmp_path):
+    storage_root = tmp_path / "application"
+    client = TestClient(create_app(storage_root))
+
+    created = client.post(
+        "/api/datasets",
+        json={"dataset_id": "field-test", "name": "Field test", "description": "offline"},
+    )
+    assert created.status_code == 201
+    dataset_id = created.json()["dataset_id"]
+
+    imported = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=_image_package_bytes(),
+        headers={"content-type": "application/zip"},
+    )
+    assert imported.status_code == 200
+    assert imported.json()["added_observations"] == 1
+
+    detail = client.get(f"/api/datasets/{dataset_id}")
+    assert detail.status_code == 200
+    assert detail.json()["stats"]["observation_counts"] == {"image_frame": 1}
+
+    observations = client.get(f"/api/datasets/{dataset_id}/observations")
+    assert observations.status_code == 200
+    image_observation = observations.json()["items"][0]
+    assert image_observation["record"]["capture_timestamp"]["source_timestamp"]["value_ns"] == "1000000000"
+
+    quality_url = f"/api/datasets/{dataset_id}/quality"
+    assert client.get(quality_url).status_code == 404
+    assert client.get(f"/api/datasets/{dataset_id}/quality/history").json() == []
+    quality = client.post(quality_url)
+    assert quality.status_code == 200
+    assert quality.json()["observation_counts"]["image_frame"] == 1
+
+    media_url = (
+        f"/api/datasets/{dataset_id}/observations/frame-1/media?kind=image_frame"
+    )
+    media_response = client.get(media_url)
+    assert media_response.status_code == 200
+    assert media_response.headers["content-type"] == "image/png"
+
+    process_url = (
+        f"/api/datasets/{dataset_id}/observations/frame-1/process?kind=image_frame"
+    )
+    processed = client.post(process_url)
+    assert processed.status_code == 200
+    assert processed.json()["result"]["status"] == "succeeded"
+    assert processed.json()["result"]["pixels_decoded"] is True
+
+    reopened_client = TestClient(create_app(storage_root))
+    runs = reopened_client.get(f"/api/datasets/{dataset_id}/runs")
+    assert runs.status_code == 200
+    assert len(runs.json()) == 1
+    assert runs.json()[0]["result"]["source"]["observation_id"] == "frame-1"
+    saved_quality = reopened_client.get(
+        f"/api/datasets/{dataset_id}/quality/history"
+    )
+    assert saved_quality.status_code == 200
+    assert len(saved_quality.json()) == 1
+    assert saved_quality.json()[0]["report"]["observation_counts"]["image_frame"] == 1
+
+
+def test_dataset_api_surfaces_invalid_zip_and_unknown_observation(tmp_path):
+    client = TestClient(create_app(tmp_path / "application"))
+    created = client.post("/api/datasets", json={"name": "Empty"})
+    dataset_id = created.json()["dataset_id"]
+
+    invalid_import = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=b"not a zip",
+        headers={"content-type": "application/zip"},
+    )
+    assert invalid_import.status_code == 422
+
+    missing = client.post(
+        f"/api/datasets/{dataset_id}/observations/missing/process?kind=image_frame"
+    )
+    assert missing.status_code == 404
+
+    assert client.get(f"/api/datasets/{dataset_id}/runs").json() == []
+
+    client.app.state.dataset_store.delete_dataset(dataset_id, confirm=True)
+    deleted_observations = client.get(
+        f"/api/datasets/{dataset_id}/observations"
+    )
+    assert deleted_observations.status_code == 409
+
+
+def test_import_rejects_archive_path_traversal_without_writing_outside_package(tmp_path):
+    storage_root = tmp_path / "application"
+    client = TestClient(create_app(storage_root))
+    dataset_id = client.post(
+        "/api/datasets", json={"name": "Path validation"}
+    ).json()["dataset_id"]
+    archive_buffer = BytesIO()
+    with ZipFile(archive_buffer, "w") as archive:
+        archive.writestr("../escaped.txt", "not allowed")
+
+    response = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=archive_buffer.getvalue(),
+        headers={"content-type": "application/zip"},
+    )
+
+    assert response.status_code == 422
+    assert not (tmp_path / "escaped.txt").exists()
+
+
+def test_observation_pagination_reports_lookahead_correctly(tmp_path):
+    client = TestClient(create_app(tmp_path / "application"))
+    dataset_id = client.post(
+        "/api/datasets", json={"name": "Pagination"}
+    ).json()["dataset_id"]
+    response = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=_image_package_bytes(image_count=2),
+        headers={"content-type": "application/zip"},
+    )
+    assert response.status_code == 200
+
+    first_page = client.get(
+        f"/api/datasets/{dataset_id}/observations?limit=1"
+    )
+    second_page = client.get(
+        f"/api/datasets/{dataset_id}/observations?limit=1&offset=1"
+    )
+
+    assert [item["observation_id"] for item in first_page.json()["items"]] == ["frame-1"]
+    assert first_page.json()["has_more"] is True
+    assert [item["observation_id"] for item in second_page.json()["items"]] == ["frame-2"]
+    assert second_page.json()["has_more"] is False
+
+
+def test_corrupt_image_returns_decode_error_and_persists_failed_run(tmp_path):
+    client = TestClient(create_app(tmp_path / "application"))
+    dataset_id = client.post(
+        "/api/datasets", json={"name": "Corrupt media"}
+    ).json()["dataset_id"]
+    imported = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=_image_package_bytes(image_payload=b"not an image"),
+        headers={"content-type": "application/zip"},
+    )
+    assert imported.status_code == 200
+
+    preview = client.get(
+        f"/api/datasets/{dataset_id}/observations/frame-1/media?kind=image_frame"
+    )
+    processed = client.post(
+        f"/api/datasets/{dataset_id}/observations/frame-1/process?kind=image_frame"
+    )
+
+    assert preview.status_code == 415
+    assert "corrupt" in preview.json()["detail"]
+    assert processed.status_code == 200
+    assert processed.json()["result"]["status"] == "failed"
+    assert processed.json()["result"]["errors"][0]["code"] == "decode_failure"
+    runs = client.get(f"/api/datasets/{dataset_id}/runs").json()
+    assert len(runs) == 1
+    assert runs[0]["result"]["status"] == "failed"
+
+
+def test_import_rejects_zip_file_directory_collision(tmp_path):
+    client = TestClient(create_app(tmp_path / "application"))
+    dataset_id = client.post(
+        "/api/datasets", json={"name": "Collision"}
+    ).json()["dataset_id"]
+    archive_buffer = BytesIO()
+    with ZipFile(archive_buffer, "w") as archive:
+        archive.writestr("nested", "file")
+        archive.writestr("nested/child", "child")
+
+    response = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=archive_buffer.getvalue(),
+        headers={"content-type": "application/zip"},
+    )
+
+    assert response.status_code == 422
+    assert "conflicts with a file" in response.json()["detail"]
+
+
+def test_application_result_store_adds_quality_history_to_schema_version_one(tmp_path):
+    database_path = tmp_path / "application-state.sqlite3"
+    connection = sqlite3.connect(database_path)
+    connection.execute(
+        "CREATE TABLE media_runs ("
+        "run_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+        "observation_id TEXT NOT NULL, source_payload_sha256 TEXT NOT NULL, "
+        "created_at TEXT NOT NULL, result_json TEXT NOT NULL)"
+    )
+    connection.execute("PRAGMA user_version = 1")
+    connection.commit()
+    connection.close()
+
+    store = ApplicationResultStore(database_path)
+
+    assert store.list_quality_for_dataset("any-dataset") == []
+
+
+def test_application_result_store_rejects_unversioned_nonempty_database(tmp_path):
+    database_path = tmp_path / "application-state.sqlite3"
+    connection = sqlite3.connect(database_path)
+    connection.execute("CREATE TABLE unrelated (value TEXT)")
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(RuntimeError, match="unversioned"):
+        ApplicationResultStore(database_path)

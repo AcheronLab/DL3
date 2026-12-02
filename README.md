@@ -1,84 +1,127 @@
 # DRONE LAB 3.0
 
-DRONE LAB 3.0 is a modular Linux-based AI drone research workstation for drone telemetry, video recording, visual perception, scientific 3D reconstruction, spatial mapping, and interactive visualization.
+DRONE LAB 3.0 is an offline-first research workstation foundation for managing
+drone datasets, validating metadata and payload integrity, inspecting supported
+still images, and running bounded image-decoding preflight. It works without a
+connected drone, GPU, external service, or model download.
 
-## Architecture principles
+## Current application workflow
 
-- CPU correctness is the guaranteed baseline.
-- GPU acceleration is optional and must never be assumed.
-- The AMD Radeon RX 5700 XT / gfx1010 is not declared an officially supported PyTorch/ROCm GPU.
-- Python provides research orchestration and AI integration; C++20 provides profile-identified native performance paths; TypeScript provides the frontend.
-- Shared, versioned contracts separate drone, geometry, reconstruction, mapping, evaluation, and application components.
-- Recording remains independent from reconstruction and inference.
-- Phase 1 is limited to repository and software-foundation planning. It does not create reconstruction, drone, model, or frontend implementations.
+The local application supports:
 
-## Repository status
+1. Creating and selecting datasets in a local SQLite catalog.
+2. Importing the versioned `drone3d.dataset` interchange format from a ZIP
+   package containing `manifest.json` at its root.
+3. Inspecting dataset statistics, observation metadata, timestamps, clocks,
+   payload references, and supported PNG/JPEG previews.
+4. Running the existing dataset-quality checks with general, image-sequence,
+   image+IMU, or pose-analysis readiness profiles.
+5. Running Pillow-backed still-image decoding and reopening saved quality
+   assessments and processing metadata without changing original dataset files.
 
-Phase 1 creates only the root project documentation and Git foundation. Scientific dependencies, GPU stacks, model checkpoints, dataset downloads, Tello communication, and video reconstruction are not part of this phase.
+Quality and integrity reports do not establish reconstruction, SLAM, or
+algorithmic accuracy. Video decoding, Tello integration, reconstruction,
+sensor fusion, AI inference, and GPU acceleration remain outside the
+implemented offline workflow.
 
-## Phase 0 documentation
+## Developer setup
 
-See `docs/DRONE_LAB_3_0_PHASE0_DECISION.md` for the approved architecture and hardware assessment.
-
-See `docs/PHASE1_PROGRESS.md` for the Phase 1 scope and work-package status.
-
-## Development workflow
-
-All development checks use the repository root. The provided script detects missing tools and does not install dependencies.
-
-### Python
-
-Install the approved runtime and test dependencies later when `uv` is available. Run these commands from the repository root so they create and populate the project environment at `.venv`:
+Python 3.12 is required. Install the project and its test tools plus the
+approved optional Pillow media extra:
 
 ```bash
-uv venv
-uv pip install --python .venv/bin/python "fastapi>=0.115,<1" "pydantic>=2,<3" "uvicorn>=0.30,<1" pytest
+poetry install --with dev --extras media
 ```
 
-Run syntax and tests from the repository root:
+Install the frontend dependencies from the existing npm lockfile:
 
 ```bash
-scripts/dev.sh python
-.venv/bin/python -c 'import ast, pathlib; [ast.parse(p.read_text(), filename=str(p)) for d in (pathlib.Path("src"), pathlib.Path("tests")) for p in d.rglob("*.py")]'
-.venv/bin/python -m pytest -p no:cacheprovider -q
+npm --prefix frontend ci
 ```
 
-Both the script and the manual test command use `.venv/bin/python`. If `.venv/bin/python` is missing, recreate `.venv` and install the dependencies before running tests.
+The locked frontend build toolchain requires Node.js `^20.19.0` or
+`>=22.12.0`.
 
-### C++20
+## Run the application
 
-With CMake and a C++ compiler available:
-
-```bash
-cmake -S cpp -B build -G Ninja  # omit -G Ninja when Ninja is unavailable
-cmake --build build
-ctest --test-dir build --output-on-failure
-scripts/dev.sh cpp
-```
-
-CMake build files remain under `build/`, outside the source directories.
-
-### Frontend
-
-Run these commands from the repository root; `--prefix frontend` selects the package directory:
+For a single local application serving a production-built frontend:
 
 ```bash
-npm --prefix frontend install
-npm --prefix frontend run dev
 npm --prefix frontend run build
-scripts/dev.sh frontend
+poetry run uvicorn drone3d.api.application:app --host 127.0.0.1 --port 8000
 ```
 
-`npm --prefix frontend install` is intentionally not executed by repository scripts. Static frontend validation is available without dependencies.
+Open <http://127.0.0.1:8000>. When `frontend/dist/index.html` exists, FastAPI
+serves the built UI and API from the same origin.
 
-### Unified entry point
+For frontend development with Vite hot reload, run the API in one terminal:
 
 ```bash
-scripts/dev.sh python
-scripts/dev.sh cpp
-scripts/dev.sh frontend
-scripts/dev.sh all
-scripts/dev.sh help
+poetry run uvicorn drone3d.api.application:app --host 127.0.0.1 --port 8000
 ```
 
-Missing tools return a clear error and a non-zero exit status. The script never installs dependencies, silently skips failed tests, or modifies source files.
+Then start Vite in another terminal:
+
+```bash
+npm --prefix frontend run dev
+```
+
+Open the local URL printed by Vite. Its `/api`, `/health`, and `/hardware`
+requests proxy to `127.0.0.1:8000`.
+
+The catalog and payloads default to `~/.local/share/drone3d`. Set
+`DRONE3D_DATA_DIR` to use another local directory. Keep this application bound
+to loopback unless deployment security and access control have been designed.
+
+## Import a dataset package
+
+Create a dataset in the UI, select it, then choose a ZIP package. The package
+must have `manifest.json` at its root and contain each relative payload path
+declared by the manifest. For example:
+
+```text
+recording/
+├── manifest.json
+└── media/
+    └── frame-000001.png
+```
+
+From inside `recording/`, create the archive:
+
+```bash
+zip -r ../recording.zip manifest.json media/
+```
+
+The local API accepts archives up to 512 MiB and validates member paths,
+symbolic links, entry count, and expanded size before import. Import validation
+errors are shown in the UI; the dataset can be selected again and corrected
+after an error. Reimporting an identical package is idempotent.
+
+The manifest is versioned and strictly validated. See
+[Offline Dataset Management and Ingestion](docs/OFFLINE_DATASETS.md) for the
+package schema and storage semantics.
+
+## Development checks
+
+```bash
+poetry check --lock
+poetry run pytest -q
+poetry run python -m compileall -q src/drone3d tests
+npm --prefix frontend run build
+git diff --check
+```
+
+The frontend currently has a production TypeScript/Vite build check; no
+browser-test framework or browser binary is configured. Python API integration
+tests exercise create/import/inspect/quality/decode/result-reopen workflows offline.
+Verification runs and known limitations are recorded in
+[docs/TEST_HISTORY.md](docs/TEST_HISTORY.md).
+
+## Architecture and roadmap
+
+See [Phase 0 decisions](docs/DRONE_LAB_3_0_PHASE0_DECISION.md),
+[dataset quality and preflight](docs/DATASET_QUALITY_AND_PREFLIGHT.md), and
+[media pipeline architecture](docs/MEDIA_PIPELINE_AND_DEPENDENCIES.md).
+CPU correctness is the guaranteed baseline. GPU capability is not inferred
+from the host, and optional drone, video, reconstruction, or learned-model
+features require separate implementation and dependency approval.

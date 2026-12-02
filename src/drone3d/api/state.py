@@ -1,0 +1,220 @@
+"""Application-owned processing history, kept separate from dataset catalogs."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from collections.abc import Iterator
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+from uuid import uuid4
+
+from drone3d.datasets.media import MediaProcessingResult
+from drone3d.datasets.quality import DatasetQualityReport
+
+_STATE_SCHEMA_VERSION = 2
+
+
+class ApplicationStateError(RuntimeError):
+    """Application state storage is invalid or incompatible."""
+
+
+class ApplicationResultStore:
+    """Persist quality and processing results separately from source datasets."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_symlink():
+            raise ApplicationStateError("application state database cannot be a symlink")
+        connection = self._connect()
+        try:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                tables = connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+                if tables:
+                    raise ApplicationStateError(
+                        "unversioned application state database contains tables"
+                    )
+                self._create_tables(connection)
+                connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
+                connection.commit()
+            elif version == 1:
+                self._validate_table(
+                    connection,
+                    "media_runs",
+                    {
+                        "run_id",
+                        "dataset_id",
+                        "observation_id",
+                        "source_payload_sha256",
+                        "created_at",
+                        "result_json",
+                    },
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS quality_reports ("
+                    "report_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+                    "profile TEXT NOT NULL, created_at TEXT NOT NULL, report_json TEXT NOT NULL)"
+                )
+                self._validate_table(
+                    connection,
+                    "quality_reports",
+                    {"report_id", "dataset_id", "profile", "created_at", "report_json"},
+                )
+                connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
+                connection.commit()
+            elif version != _STATE_SCHEMA_VERSION:
+                raise ApplicationStateError(
+                    f"unsupported application state schema version: {version}"
+                )
+            else:
+                self._validate_table(
+                    connection,
+                    "media_runs",
+                    {
+                        "run_id",
+                        "dataset_id",
+                        "observation_id",
+                        "source_payload_sha256",
+                        "created_at",
+                        "result_json",
+                    },
+                )
+                self._validate_table(
+                    connection,
+                    "quality_reports",
+                    {"report_id", "dataset_id", "profile", "created_at", "report_json"},
+                )
+        except sqlite3.Error:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _create_tables(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "CREATE TABLE media_runs ("
+            "run_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+            "observation_id TEXT NOT NULL, source_payload_sha256 TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, result_json TEXT NOT NULL)"
+        )
+        connection.execute(
+            "CREATE TABLE quality_reports ("
+            "report_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+            "profile TEXT NOT NULL, created_at TEXT NOT NULL, report_json TEXT NOT NULL)"
+        )
+
+    @staticmethod
+    def _validate_table(
+        connection: sqlite3.Connection,
+        table: str,
+        required_columns: set[str],
+    ) -> None:
+        columns = {
+            row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+        }
+        if not required_columns.issubset(columns):
+            raise ApplicationStateError(
+                f"application state table {table!r} is missing required columns"
+            )
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 30000")
+        return connection
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    def record(self, result: MediaProcessingResult) -> str:
+        run_id = uuid4().hex
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO media_runs "
+                "(run_id, dataset_id, observation_id, source_payload_sha256, created_at, result_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    result.source.dataset_id,
+                    result.source.observation_id,
+                    result.source.source_payload_sha256,
+                    created_at,
+                    result.model_dump_json(),
+                ),
+            )
+        return run_id
+
+    def list_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT run_id, observation_id, source_payload_sha256, created_at, result_json "
+                "FROM media_runs WHERE dataset_id=? ORDER BY created_at, run_id",
+                (dataset_id,),
+            ).fetchall()
+        return [
+            {
+                "run_id": row["run_id"],
+                "observation_id": row["observation_id"],
+                "source_payload_sha256": row["source_payload_sha256"],
+                "created_at": row["created_at"],
+                "result": json.loads(row["result_json"]),
+            }
+            for row in rows
+        ]
+
+    def record_quality(self, report: DatasetQualityReport) -> str:
+        report_id = uuid4().hex
+        created_at = report.created_at.isoformat()
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO quality_reports "
+                "(report_id, dataset_id, profile, created_at, report_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    report_id,
+                    report.dataset_id,
+                    report.profile.value,
+                    created_at,
+                    report.model_dump_json(),
+                ),
+            )
+        return report_id
+
+    def list_quality_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT report_id, profile, created_at, report_json "
+                "FROM quality_reports WHERE dataset_id=? ORDER BY created_at, report_id",
+                (dataset_id,),
+            ).fetchall()
+        return [
+            {
+                "report_id": row["report_id"],
+                "profile": row["profile"],
+                "created_at": row["created_at"],
+                "report": json.loads(row["report_json"]),
+            }
+            for row in rows
+        ]
