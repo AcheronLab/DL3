@@ -1,0 +1,93 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+.venv/
+venv/
+ENV/
+env/
+*.egg-info/
+dist/
+build/
+
+# Python packaging and tooling
+uv.lock.tmp/
+.wheelhouse/
+
+# C/C++
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+*.exe
+*.pdb
+CMakeCache.txt
+CMakeFiles/
+cmake-build-*/
+build*/
+out/
+compile_commands.json
+
+# Node.js / frontend
+node_modules/
+*.tsbuildinfo
+.pnpm-store/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+dist/
+coverage/
+.vite/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime output and caches
+.cache/
+.tmp/
+tmp/
+logs/
+*.log
+
+# Research data and model checkpoints
+/data/
+/models/
+checkpoints/
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.engine
+*.trt
+
+# Standard reconstruction and archive outputs
+*.ply
+*.pcd
+*.las
+*.laz
+*.bag
+*.zarr/
+*.parquet.tmp
