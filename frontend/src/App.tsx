@@ -78,6 +78,13 @@ type ReconstructionRun = {
       triangulated_point_count: number
       median_reprojection_error_px: number | null
       median_parallax_degrees: number | null
+      essential_matrix_inlier_count?: number | null
+      pose_support_ratio?: number | null
+      positive_depth_support_ratio?: number | null
+      first_inlier_spatial_bin_count?: number | null
+      second_inlier_spatial_bin_count?: number | null
+      first_inlier_hull_area_ratio?: number | null
+      second_inlier_hull_area_ratio?: number | null
     } | null
     artifacts: Array<{ artifact_id: string; kind: string; sha256: string }>
     issues: Array<{ reason: string; message: string; observation_id: string | null }>
@@ -148,6 +155,20 @@ function statusClass(status: string): string {
 
 function humanize(value: string): string {
   return value.replace(/_/g, ' ')
+}
+
+function formatPercentage(value: number | null | undefined): string {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? `${(value * 100).toFixed(1)}%`
+    : 'Not recorded'
+}
+
+function formatSpatialCoverage(
+  bins: number | null | undefined,
+  hullAreaRatio: number | null | undefined,
+): string {
+  const binCount = typeof bins === 'number' ? `${bins}/16 bins` : 'Not recorded'
+  return `${binCount} · ${formatPercentage(hullAreaRatio)} hull`
 }
 
 export default function App() {
@@ -533,8 +554,13 @@ export default function App() {
       )
       if (response.result.status === 'not_implemented') {
         setError('Reconstruction is not implemented: no reconstruction algorithm is configured.')
-      } else if (response.result.status === 'insufficient_data' || response.result.status === 'failed') {
-        setError(response.result.issues[0]?.message ?? 'Reconstruction preflight failed.')
+      } else if (response.result.status !== 'succeeded') {
+        const message = response.result.issues[0]?.message ?? 'Reconstruction did not complete.'
+        setError(
+          response.result.status === 'quality_rejected'
+            ? `Reconstruction quality rejected: ${message}`
+            : message,
+        )
       }
       setSection('processing')
     } catch (cause) {
@@ -836,22 +862,32 @@ export default function App() {
               <p className="panel-copy">Runs verify source hashes, decode supported still images with Pillow, and persist result metadata separately from original dataset payloads.</p>
               <div className="quality-controls">
                 <button className="button button-primary" type="button" onClick={runReconstruction} disabled={Boolean(busyAction)}>
-                  {busyAction === 'reconstruction' ? 'Checking reconstruction…' : 'Run reconstruction preflight'}
+                  {busyAction === 'reconstruction' ? 'Running reconstruction…' : 'Run two-view reconstruction'}
                 </button>
               </div>
               {reconstructionRuns.length > 0 && (
                 <div className="history-list">
                   <h3>Reconstruction history <span>{reconstructionRuns.length}</span></h3>
                   {reconstructionRuns.slice().reverse().map((run) => (
-                    <div className="history-row" key={run.run_id}>
+                    <div
+                      className="history-row reconstruction-history-row"
+                      data-reconstruction-status={run.result.status}
+                      key={run.run_id}
+                    >
                       <div>
-                        <strong>{humanize(run.result.status)}</strong>
+                        <strong className={statusClass(run.result.status)} role="status">
+                          {humanize(run.result.status)}
+                        </strong>
                         <span>{run.algorithm_id} · {new Date(run.created_at).toLocaleString()}</span>
                       </div>
-                      <span>{run.result.points.length} points · {run.result.artifacts.length} artifacts</span>
+                      <span className="reconstruction-summary">
+                        {run.result.status === 'succeeded'
+                          ? `${run.result.points.length} accepted points · ${run.result.artifacts.length} saved artifacts`
+                          : 'No accepted reconstruction or downloadable artifacts'}
+                      </span>
                       {run.result.status === 'succeeded' && run.result.artifacts.map((artifact) => (
                         <a
-                          className="button button-secondary"
+                          className="button button-secondary reconstruction-artifact-link"
                           key={artifact.sha256}
                           href={`/api/datasets/${encodeURIComponent(selectedDatasetId)}/reconstruction/runs/${encodeURIComponent(run.run_id)}/artifacts/${encodeURIComponent(artifact.sha256)}`}
                           download={artifact.kind === 'sparse_point_cloud' ? 'point-cloud.ply' : 'manifest.json'}
@@ -860,13 +896,49 @@ export default function App() {
                         </a>
                       ))}
                       {run.result.quality && (
-                        <div className="hash-line">
-                          <span>{run.result.quality.first_feature_count} / {run.result.quality.second_feature_count} features · {run.result.quality.candidate_correspondence_count} candidates · {run.result.quality.geometric_inlier_count} inliers · {run.result.quality.triangulated_point_count} points</span>
-                          <span>Parallax: {run.result.quality.median_parallax_degrees?.toFixed(2) ?? 'unknown'} deg · Reprojection: {run.result.quality.median_reprojection_error_px?.toFixed(2) ?? 'unknown'} px · unknown relative scale</span>
+                        <div className="hash-line reconstruction-diagnostics">
+                          <span>{run.result.quality.first_feature_count} / {run.result.quality.second_feature_count} features · {run.result.quality.candidate_correspondence_count} candidates · {run.result.quality.geometric_inlier_count} geometric inliers</span>
+                          {run.result.status === 'succeeded' && (
+                            <span>{run.result.quality.triangulated_point_count} triangulated points · unknown relative scale</span>
+                          )}
+                          <dl className="geometry-diagnostics">
+                            <div>
+                              <dt>Essential-matrix inliers</dt>
+                              <dd>{run.result.quality.essential_matrix_inlier_count ?? 'Not recorded'}</dd>
+                            </div>
+                            <div>
+                              <dt>Pose support</dt>
+                              <dd>{formatPercentage(run.result.quality.pose_support_ratio)}</dd>
+                            </div>
+                            <div>
+                              <dt>Positive-depth support</dt>
+                              <dd>{formatPercentage(run.result.quality.positive_depth_support_ratio)}</dd>
+                            </div>
+                            <div>
+                              <dt>First image inlier coverage</dt>
+                              <dd>{formatSpatialCoverage(
+                                run.result.quality.first_inlier_spatial_bin_count,
+                                run.result.quality.first_inlier_hull_area_ratio,
+                              )}</dd>
+                            </div>
+                            <div>
+                              <dt>Second image inlier coverage</dt>
+                              <dd>{formatSpatialCoverage(
+                                run.result.quality.second_inlier_spatial_bin_count,
+                                run.result.quality.second_inlier_hull_area_ratio,
+                              )}</dd>
+                            </div>
+                            <div>
+                              <dt>Parallax / reprojection</dt>
+                              <dd>{run.result.quality.median_parallax_degrees?.toFixed(2) ?? 'Not recorded'}° / {run.result.quality.median_reprojection_error_px?.toFixed(2) ?? 'Not recorded'} px</dd>
+                            </div>
+                          </dl>
                         </div>
                       )}
                       {run.result.issues.map((issue) => (
-                        <p className="inline-error" key={`${issue.reason}:${issue.message}`}>{issue.reason}: {issue.message}</p>
+                        <p className="inline-error reconstruction-issue" role="alert" key={`${issue.reason}:${issue.message}`}>
+                          {humanize(issue.reason)}: {issue.message}
+                        </p>
                       ))}
                     </div>
                   ))}

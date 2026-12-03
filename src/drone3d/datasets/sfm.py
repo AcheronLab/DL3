@@ -45,6 +45,9 @@ class SfmConfig:
     maximum_median_reprojection_error_px: float = 2.0
     maximum_depth_relative: float = 100.0
     maximum_homography_inlier_ratio: float = 0.45
+    minimum_positive_depth_support_ratio: float = 0.60
+    minimum_inlier_spatial_bins: int = 6
+    minimum_inlier_hull_area_ratio: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -70,8 +73,15 @@ class FeatureDiagnostics:
 @dataclass(frozen=True)
 class GeometryDiagnostics:
     essential_matrix: object
+    essential_matrix_inlier_count: int
     geometric_inlier_count: int
     inlier_ratio: float
+    pose_support_ratio: float
+    positive_depth_support_ratio: float
+    first_inlier_spatial_bin_count: int
+    second_inlier_spatial_bin_count: int
+    first_inlier_hull_area_ratio: float
+    second_inlier_hull_area_ratio: float
     triangulated_point_count: int
     rejected_point_count: int
     median_reprojection_error_px: float
@@ -232,6 +242,23 @@ def _matrix3x3(matrix: object) -> Matrix3x3:
     return tuple(tuple(float(value) for value in row) for row in matrix)  # type: ignore[return-value]
 
 
+def _spatial_coverage(points: object, width: int, height: int) -> tuple[int, float]:
+    import cv2
+    import numpy as np
+
+    coordinates = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if not len(coordinates):
+        return 0, 0.0
+    columns = np.clip((coordinates[:, 0] / width * 4).astype(int), 0, 3)
+    rows = np.clip((coordinates[:, 1] / height * 4).astype(int), 0, 3)
+    bins = len(set(zip(columns.tolist(), rows.tolist(), strict=True)))
+    if len(coordinates) < 3:
+        return bins, 0.0
+    hull = cv2.convexHull(coordinates.astype(np.float32))
+    area_ratio = float(cv2.contourArea(hull)) / (width * height)
+    return bins, area_ratio
+
+
 def run_calibrated_geometry(
     first_gray: object,
     second_gray: object,
@@ -302,6 +329,9 @@ def run_calibrated_geometry(
         raise RuntimeError("essential-matrix estimation failed")
 
     recover_mask = inlier_mask.ravel().astype(np.uint8)
+    essential_inlier_count = int(np.count_nonzero(recover_mask))
+    if essential_inlier_count == 0:
+        raise RuntimeError("essential-matrix estimation found no inliers")
     _, rotation, translation, pose_mask = cv2.recoverPose(
         essential,
         first_points,
@@ -312,6 +342,17 @@ def run_calibrated_geometry(
     mask = pose_mask.ravel().astype(bool)
     geometric_inliers = int(mask.sum())
     inlier_ratio = geometric_inliers / max(len(retained_matches), 1)
+    pose_support_ratio = geometric_inliers / essential_inlier_count
+    first_inlier_spatial_bins, first_inlier_hull_area_ratio = _spatial_coverage(
+        first_points[mask],
+        first_gray.shape[1],
+        first_gray.shape[0],
+    )
+    second_inlier_spatial_bins, second_inlier_hull_area_ratio = _spatial_coverage(
+        second_points[mask],
+        second_gray.shape[1],
+        second_gray.shape[0],
+    )
 
     if not np.all(np.isfinite(rotation)) or not np.all(np.isfinite(translation)):
         raise RuntimeError("pose recovery produced non-finite values")
@@ -391,8 +432,17 @@ def run_calibrated_geometry(
     )
     return GeometryDiagnostics(
         essential_matrix=essential,
+        essential_matrix_inlier_count=essential_inlier_count,
         geometric_inlier_count=geometric_inliers,
         inlier_ratio=inlier_ratio,
+        pose_support_ratio=pose_support_ratio,
+        positive_depth_support_ratio=(
+            int(valid_points.shape[0]) / essential_inlier_count
+        ),
+        first_inlier_spatial_bin_count=first_inlier_spatial_bins,
+        second_inlier_spatial_bin_count=second_inlier_spatial_bins,
+        first_inlier_hull_area_ratio=first_inlier_hull_area_ratio,
+        second_inlier_hull_area_ratio=second_inlier_hull_area_ratio,
         triangulated_point_count=int(valid_points.shape[0]),
         rejected_point_count=rejected + int(len(points) - len(valid_indices)),
         median_reprojection_error_px=median_error,
@@ -409,6 +459,66 @@ def run_calibrated_geometry(
 
 def issue(reason: ReconstructionFailureReason, message: str) -> ReconstructionIssue:
     return ReconstructionIssue(reason=reason, message=message)
+
+
+def _geometry_quality_issues(
+    geometry: GeometryDiagnostics,
+    config: SfmConfig,
+) -> list[ReconstructionIssue]:
+    import numpy as np
+
+    quality_issues: list[ReconstructionIssue] = []
+    if geometry.geometric_inlier_count < config.minimum_geometric_inliers:
+        quality_issues.append(issue(
+            ReconstructionFailureReason.INSUFFICIENT_INLIERS,
+            f"Geometric inlier count {geometry.geometric_inlier_count} is below {config.minimum_geometric_inliers}.",
+        ))
+    if geometry.inlier_ratio < config.minimum_inlier_ratio:
+        quality_issues.append(issue(
+            ReconstructionFailureReason.INSUFFICIENT_INLIERS,
+            f"Geometric inlier ratio {geometry.inlier_ratio:.3f} is below {config.minimum_inlier_ratio:.3f}.",
+        ))
+    if geometry.positive_depth_support_ratio < config.minimum_positive_depth_support_ratio:
+        quality_issues.append(issue(
+            ReconstructionFailureReason.INSUFFICIENT_CHEIRALITY,
+            f"Positive-depth triangulation retained {geometry.positive_depth_support_ratio:.3f} "
+            f"of essential-matrix inliers; at least "
+            f"{config.minimum_positive_depth_support_ratio:.3f} is required.",
+        ))
+    if geometry.triangulated_point_count < config.minimum_triangulated_points:
+        quality_issues.append(issue(
+            ReconstructionFailureReason.INSUFFICIENT_CHEIRALITY,
+            f"Triangulated point count {geometry.triangulated_point_count} is below {config.minimum_triangulated_points}.",
+        ))
+    spatial_coverage = (
+        ("first", geometry.first_inlier_spatial_bin_count, geometry.first_inlier_hull_area_ratio),
+        ("second", geometry.second_inlier_spatial_bin_count, geometry.second_inlier_hull_area_ratio),
+    )
+    for view, bin_count, hull_area_ratio in spatial_coverage:
+        if (
+            bin_count < config.minimum_inlier_spatial_bins
+            or hull_area_ratio < config.minimum_inlier_hull_area_ratio
+        ):
+            quality_issues.append(issue(
+                ReconstructionFailureReason.DEGENERATE_GEOMETRY,
+                f"Geometric inliers are spatially concentrated in the {view} image "
+                f"({bin_count} bins, {hull_area_ratio:.3f} image-area coverage).",
+            ))
+    if geometry.median_parallax_degrees < config.minimum_median_parallax_degrees:
+        quality_issues.append(issue(
+            ReconstructionFailureReason.INSUFFICIENT_PARALLAX,
+            f"Median parallax {geometry.median_parallax_degrees:.3f} degrees is below {config.minimum_median_parallax_degrees:.3f}.",
+        ))
+    if (
+        not np.isfinite(geometry.median_reprojection_error_px)
+        or geometry.median_reprojection_error_px > config.maximum_median_reprojection_error_px
+    ):
+        quality_issues.append(issue(
+            ReconstructionFailureReason.EXCESSIVE_REPROJECTION_ERROR,
+            f"Median reprojection error {geometry.median_reprojection_error_px:.3f} "
+            f"exceeds {config.maximum_median_reprojection_error_px:.3f} pixels.",
+        ))
+    return quality_issues
 
 
 class SfmAlgorithm:
@@ -505,23 +615,7 @@ class SfmAlgorithm:
         except (ValueError, cv2.error) as error:
             return self._failure(pair, selection, ReconstructionFailureReason.DEGENERATE_GEOMETRY, str(error))
 
-        quality_issues: list[ReconstructionIssue] = []
-        if geometry.geometric_inlier_count < self.config.minimum_geometric_inliers:
-            quality_issues.append(issue(ReconstructionFailureReason.INSUFFICIENT_INLIERS,
-                                        f"Geometric inlier count {geometry.geometric_inlier_count} is below {self.config.minimum_geometric_inliers}."))
-        if geometry.inlier_ratio < self.config.minimum_inlier_ratio:
-            quality_issues.append(issue(ReconstructionFailureReason.INSUFFICIENT_INLIERS,
-                                        f"Geometric inlier ratio {geometry.inlier_ratio:.3f} is below {self.config.minimum_inlier_ratio:.3f}."))
-        if geometry.triangulated_point_count < self.config.minimum_triangulated_points:
-            quality_issues.append(issue(ReconstructionFailureReason.INSUFFICIENT_CHEIRALITY,
-                                        f"Triangulated point count {geometry.triangulated_point_count} is below {self.config.minimum_triangulated_points}."))
-        if geometry.median_parallax_degrees < self.config.minimum_median_parallax_degrees:
-            quality_issues.append(issue(ReconstructionFailureReason.INSUFFICIENT_PARALLAX,
-                                        f"Median parallax {geometry.median_parallax_degrees:.3f} degrees is below {self.config.minimum_median_parallax_degrees:.3f}."))
-        if not np.isfinite(geometry.median_reprojection_error_px) or geometry.median_reprojection_error_px > self.config.maximum_median_reprojection_error_px:
-            quality_issues.append(issue(ReconstructionFailureReason.EXCESSIVE_REPROJECTION_ERROR,
-                                        f"Median reprojection error {geometry.median_reprojection_error_px:.3f} exceeds {self.config.maximum_median_reprojection_error_px:.3f} pixels."))
-
+        quality_issues = _geometry_quality_issues(geometry, self.config)
         if quality_issues:
             return ReconstructionRunResult(
                 dataset_id=pair.first.dataset_id,
@@ -696,6 +790,13 @@ class SfmAlgorithm:
             mutual_match_count=feature_diagnostics.mutual_match_count,
             spatial_distribution_bins=feature_diagnostics.spatial_bin_count,
             homography_inlier_ratio=geometry.homography_inlier_ratio,
+            essential_matrix_inlier_count=geometry.essential_matrix_inlier_count,
+            pose_support_ratio=geometry.pose_support_ratio,
+            positive_depth_support_ratio=geometry.positive_depth_support_ratio,
+            first_inlier_spatial_bin_count=geometry.first_inlier_spatial_bin_count,
+            second_inlier_spatial_bin_count=geometry.second_inlier_spatial_bin_count,
+            first_inlier_hull_area_ratio=geometry.first_inlier_hull_area_ratio,
+            second_inlier_hull_area_ratio=geometry.second_inlier_hull_area_ratio,
         )
 
     def _write_artifacts(

@@ -336,6 +336,109 @@ Repeated detector/matcher benchmark over 7 runs: median 0.054427 seconds,
 p95 0.056263 seconds, 81,484 KiB peak RSS, 1,200 features per view, and 338
 mutual matches. Complete-pipeline cold/warm timing is not yet benchmarked.
 
+## 2026-12-03 - Phase 3.5 false-pose acceptance investigation
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Deterministic 4-seed × 4-ratio experiment | `poetry run pytest -q -s tests/test_sfm.py::test_seeded_ratio_threshold_matrix` | Passed: **16 configurations**; all geometric and pose diagnostics printed and recorded below. |
+| Ground-truth and rejection regression | `poetry run pytest -q tests/test_sfm.py::test_multi_seed_ground_truth_geometry_metrics tests/test_sfm.py::test_spatially_concentrated_correspondences_are_rejected` | Passed: correct seed/ratio rejection and concentrated-region rejection. |
+| Focused SfM tests | `poetry run pytest -q tests/test_sfm.py` | Passed: **13 passed**. |
+| SfM/API/reconstruction integration | `poetry run pytest -q tests/test_sfm.py tests/test_api.py tests/test_reconstruction.py` | Passed: **39 passed**. |
+| Full Python suite | `poetry run pytest -q` | Passed: **142 passed**. |
+| Python compilation | `poetry run python -m compileall -q src/drone3d tests` | Passed (exit 0). |
+
+Experiment configuration: Python 3.12.3, OpenCV 4.12.0, ORB maximum
+features 1200, default `SfmConfig`, ratio thresholds 0.75/0.70/0.65/0.60,
+with OpenCV RNG reset to 123456 immediately before each geometry run. Each
+seed's rendered input pair is reused unchanged across its four thresholds.
+“Positive-depth support” is the bounded, finite triangulated point count
+divided by raw essential-matrix RANSAC inliers; it is not the fraction of
+ground-truth synthetic landmarks that happen to be in front of a camera.
+
+| Seed | Ratio | Tentative matches | Essential inliers (ratio) | Pose inliers (ratio) | Homography support (ratio) | Rotation error ° | Translation error ° | Positive-depth support | Median parallax ° | Median reprojection px | Triangulated points |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 314159 | .75 | 376 | 313 (.832) | 313 (.832) | 73 (.194) | .51 | 7.11 | 1.000 | 2.263 | .2494 | 313 |
+| 314159 | .70 | 325 | 285 (.877) | 285 (.877) | 67 (.206) | .38 | 6.35 | 1.000 | 2.715 | .1894 | 285 |
+| 314159 | .65 | 263 | 233 (.886) | 233 (.886) | 60 (.228) | .32 | 2.21 | 1.000 | 2.244 | .1765 | 233 |
+| 314159 | .60 | 218 | 198 (.908) | 198 (.908) | 54 (.248) | .26 | 2.36 | 1.000 | 2.528 | .2594 | 198 |
+| 271828 | .75 | 400 | 307 (.767) | 307 (.767) | 89 (.223) | .56 | 12.14 | 1.000 | 2.543 | .2591 | 307 |
+| 271828 | .70 | 343 | 268 (.781) | 268 (.781) | 82 (.239) | 1.62 | 17.24 | 1.000 | 3.735 | .3064 | 268 |
+| 271828 | .65 | 298 | 264 (.886) | 264 (.886) | 70 (.235) | .31 | 5.63 | 1.000 | 2.700 | .2083 | 264 |
+| 271828 | .60 | 247 | 209 (.846) | 209 (.846) | 70 (.283) | 1.03 | 8.13 | 1.000 | 3.451 | .2527 | 209 |
+| 161803 | .75 | 344 | 263 (.765) | 123 (.358) | 77 (.224) | 3.06 | 59.10 | .468 | 1.058 | .3416 | 123 |
+| 161803 | .70 | 297 | 245 (.825) | 245 (.825) | 67 (.226) | 1.27 | 13.74 | 1.000 | 3.426 | .2646 | 245 |
+| 161803 | .65 | 260 | 230 (.885) | 230 (.885) | 67 (.258) | .61 | 8.57 | 1.000 | 2.600 | .2451 | 230 |
+| 161803 | .60 | 220 | 173 (.786) | 172 (.782) | 53 (.241) | 1.05 | 18.99 | .994 | 2.730 | .2759 | 172 |
+| 57721 | .75 | 387 | 340 (.879) | 340 (.879) | 86 (.222) | .34 | 6.53 | 1.000 | 2.532 | .2323 | 340 |
+| 57721 | .70 | 348 | 294 (.845) | 294 (.845) | 81 (.233) | 1.38 | 16.85 | 1.000 | 3.540 | .2760 | 294 |
+| 57721 | .65 | 303 | 242 (.799) | 242 (.799) | 67 (.221) | 1.22 | 5.35 | 1.000 | 3.690 | .2174 | 242 |
+| 57721 | .60 | 250 | 222 (.888) | 208 (.832) | 59 (.236) | .75 | 1.75 | .937 | 1.856 | .2158 | 208 |
+
+Spatial coverage is reported as occupied 4×4 image bins / convex-hull image
+area for first and second views:
+
+| Seed | Ratio | First view | Second view |
+| ---: | ---: | ---: | ---: |
+| 314159 | .75 | 14 / .398 | 11 / .389 |
+| 314159 | .70 | 14 / .394 | 11 / .386 |
+| 314159 | .65 | 14 / .392 | 11 / .384 |
+| 314159 | .60 | 14 / .389 | 11 / .381 |
+| 271828 | .75 | 14 / .417 | 12 / .408 |
+| 271828 | .70 | 14 / .402 | 12 / .394 |
+| 271828 | .65 | 14 / .413 | 12 / .404 |
+| 271828 | .60 | 13 / .387 | 11 / .376 |
+| 161803 | .75 | 10 / .212 | 10 / .219 |
+| 161803 | .70 | 13 / .398 | 12 / .392 |
+| 161803 | .65 | 15 / .391 | 12 / .385 |
+| 161803 | .60 | 14 / .357 | 12 / .353 |
+| 57721 | .75 | 15 / .420 | 12 / .413 |
+| 57721 | .70 | 15 / .416 | 12 / .411 |
+| 57721 | .65 | 13 / .371 | 12 / .371 |
+| 57721 | .60 | 15 / .415 | 12 / .409 |
+
+The false 161803/.75 estimate has 59.10° translation-direction error despite
+123 recovered pose inliers from 263 essential inliers,
+1.058° median parallax, 0.3416-pixel median reprojection, and 123 triangulated
+points. Its essential inlier ratio and homography ratio look plausible, so those
+metrics alone did not expose the failure. OpenCV `recoverPose` decomposes the
+essential matrix and applies a cheirality check; independently evaluating its
+four pose candidates found positive-depth support counts of 0, 0, 214, and 49.
+The selected candidate had the wrong translation direction (59.10°), while the
+other candidate with nonzero support had only 49 points. A diagnostic
+nearest-rendered-landmark association also found about 20.3% of the selected
+123 correspondences nearest to different synthetic landmarks. This supports
+ambiguous/incorrect feature matches and weak geometric support; it does not
+prove that repeated texture alone is the cause.
+
+A separate upper-left-quadrant-only repro used 113 tentative matches and
+produced 91 pose/triangulated inliers, 1.0 positive-depth support, 6.9° median
+parallax, 0.237-pixel reprojection error, but only 0.096/0.089 image-hull
+coverage and 4/6 occupied bins. It passed the previous count, ratio,
+triangulation, parallax, reprojection, and homography checks, then failed the
+new spatial concentration gate. Existing four-seed cases have hull coverage
+at least .353 and 11 or more bins per view. The two existing noisy/baseline
+fixtures had .407/.400 and .387/.373 hull coverage and remained accepted.
+
+The acceptance path now exposes raw essential-inlier count, recoverPose
+support, bounded positive-depth support, and per-view inlier bins/hull coverage
+in reconstruction quality. It rejects when fewer than 60% of essential inliers
+survive bounded positive-depth triangulation, or when either view has fewer
+than six occupied 4×4 bins or less than 25% convex-hull image coverage. These
+are conservative safeguards based on the observed 16-case matrix and
+concentrated-region regression, not a proof of globally correct geometry.
+Existing inlier, parallax, reprojection, and homography thresholds are
+unchanged. Ratio .70 through .60 happened to avoid the 59° failure in this
+matrix, but ratio .70 still had 13.74° error and ratio .60 had 18.99°; changing
+the feature ratio is not a robust substitute for geometric validation.
+
+The earlier Phase 3.4 “positive-depth ratio 1.000 in every seed” described
+synthetic ground-truth point visibility, not reconstructed positive-depth
+support, and its seed 161803 error summary is superseded by this controlled
+experiment. Remaining limitation: these support and coverage gates reduce
+known false acceptance but cannot guarantee pose accuracy for arbitrary
+correspondence sets or scenes. No dependencies or external datasets were
+added.
+
 ## 2026-12-03 - Phase 3.3 first two-view SFM implementation
 
 | Check | Command | Result |

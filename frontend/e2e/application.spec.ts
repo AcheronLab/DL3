@@ -230,18 +230,27 @@ test('successful synthetic two-view reconstruction persists and exposes artifact
   await expect(page.getByRole('status')).toContainText('Imported 3 observations and 2 payloads')
 
   await page.getByRole('button', { name: 'Processing results', exact: true }).click()
-  await page.getByRole('button', { name: 'Run reconstruction preflight' }).click()
+  await page.getByRole('button', { name: 'Run two-view reconstruction' }).click()
 
   await expect(page.getByText('succeeded', { exact: true })).toBeVisible()
-  await expect(page.getByText('281 points · 2 artifacts', { exact: true })).toBeVisible()
-  await expect(page.getByText(/1200 \/ 1200 features · 1200 candidates · 281 inliers · 281 points/)).toBeVisible()
-  await expect(page.getByText(/unknown relative scale/)).toBeVisible()
-  await expect(page.getByRole('link', { name: 'Download manifest' })).toBeVisible()
-  await expect(page.getByRole('link', { name: 'Download PLY' })).toBeVisible()
   const datasetId = await page.getByLabel('Active dataset').inputValue()
   const history = await page.request.get(`/api/datasets/${datasetId}/reconstruction/runs`)
   const savedRuns = await history.json()
   const savedRun = savedRuns.at(-1)
+  expect(savedRun.result.status).toBe('succeeded')
+  const savedQuality = savedRun.result.quality
+  const successfulRow = page.locator(
+    '.reconstruction-history-row[data-reconstruction-status="succeeded"]',
+  )
+  await expect(successfulRow).toContainText(
+    `${savedRun.result.points.length} accepted points · 2 saved artifacts`,
+  )
+  await expect(successfulRow).toContainText(
+    `${savedQuality.geometric_inlier_count} geometric inliers`,
+  )
+  await expect(successfulRow).toContainText('unknown relative scale')
+  await expect(page.getByRole('link', { name: 'Download manifest' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Download PLY' })).toBeVisible()
   const artifactUrl = (artifact: { sha256: string }) =>
     `/api/datasets/${datasetId}/reconstruction/runs/${savedRun.run_id}/artifacts/${artifact.sha256}`
   const root = resolve(process.env.DRONE3D_E2E_ROOT ?? '', 'data', 'reconstruction-artifacts', datasetId)
@@ -267,12 +276,101 @@ test('successful synthetic two-view reconstruction persists and exposes artifact
       expect((await page.request.get(artifactUrl(artifact))).status()).toBe(409)
     }
   }
+  await expect(page.locator('.geometry-diagnostics')).toContainText(
+    `${(savedQuality.positive_depth_support_ratio * 100).toFixed(1)}%`,
+  )
+  await expect(page.locator('.geometry-diagnostics')).toContainText(
+    `${savedQuality.first_inlier_spatial_bin_count}/16 bins`,
+  )
+  await expect(page.locator('.geometry-diagnostics')).toContainText(
+    `${(savedQuality.first_inlier_hull_area_ratio * 100).toFixed(1)}% hull`,
+  )
   await page.reload()
   await page.getByLabel('Active dataset').selectOption({ label: name })
   await page.getByRole('button', { name: 'Processing results', exact: true }).click()
   await expect(page.getByText(/Reconstruction history/)).toBeVisible()
-  await expect(page.getByText('281 points · 2 artifacts', { exact: true })).toBeVisible()
+  await expect(page.getByText(/accepted points · 2 saved artifacts/)).toBeVisible()
   await expect(page.getByText(/unknown relative scale/)).toBeVisible()
+  await expect(page.locator('.geometry-diagnostics')).toContainText(
+    `${(savedQuality.positive_depth_support_ratio * 100).toFixed(1)}%`,
+  )
+}
+
+test('false synthetic pose is rejected with persisted diagnostics and no success artifacts', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = []
+  const pageErrors: string[] = []
+  const failedApiResponses: string[] = []
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(message.text())
+  })
+  page.on('pageerror', (error) => pageErrors.push(error.message))
+  page.on('response', (response) => {
+    if (response.url().includes('/api/') && response.status() >= 400) {
+      failedApiResponses.push(`${response.status()} ${response.url()}`)
+    }
+  })
+
+  await page.goto('/')
+  const name = `acceptance-sfm-rejected-${Date.now()}`
+  await createDataset(page, name)
+  await page.getByLabel('Interchange ZIP package').setInputFiles(
+    packagePath('synthetic-reconstruction-rejected.zip'),
+  )
+  await page.getByRole('button', { name: 'Import into selected dataset' }).click()
+  await expect(page.getByRole('status')).toContainText('Imported 3 observations and 2 payloads')
+
+  await page.getByRole('button', { name: 'Processing results', exact: true }).click()
+  await page.getByRole('button', { name: 'Run two-view reconstruction' }).click()
+  const rejectedRow = page.locator(
+    '.reconstruction-history-row[data-reconstruction-status="quality_rejected"]',
+  )
+  await expect(rejectedRow).toBeVisible()
+  await expect(rejectedRow.getByRole('status')).toHaveText('quality rejected')
+  await expect(rejectedRow).toContainText('No accepted reconstruction or downloadable artifacts')
+  await expect(rejectedRow.locator('a')).toHaveCount(0)
+  await expect(rejectedRow.locator('.status-succeeded')).toHaveCount(0)
+  await expect(rejectedRow).not.toContainText(/\d+ accepted points|\d+ triangulated points/)
+  await expect(rejectedRow).toContainText('Positive-depth support')
+  await expect(rejectedRow).toContainText('First image inlier coverage')
+  await expect(rejectedRow).toContainText('Second image inlier coverage')
+  await expect(rejectedRow).toContainText('insufficient cheirality')
+  await expect(page.locator('.alert-error')).toContainText('Reconstruction quality rejected')
+
+  const datasetId = await page.getByLabel('Active dataset').inputValue()
+  const history = await page.request.get(`/api/datasets/${datasetId}/reconstruction/runs`)
+  const savedRun = (await history.json()).at(-1)
+  expect(savedRun.result.status).toBe('quality_rejected')
+  expect(savedRun.result.points).toEqual([])
+  expect(savedRun.result.artifacts).toEqual([])
+  const quality = savedRun.result.quality
+  await expect(rejectedRow.locator('.geometry-diagnostics')).toContainText(
+    `${(quality.positive_depth_support_ratio * 100).toFixed(1)}%`,
+  )
+  await expect(rejectedRow.locator('.geometry-diagnostics')).toContainText(
+    `${(quality.first_inlier_hull_area_ratio * 100).toFixed(1)}% hull`,
+  )
+
+  await page.reload()
+  await page.getByLabel('Active dataset').selectOption({ label: name })
+  await page.getByRole('button', { name: 'Processing results', exact: true }).click()
+  const restoredRow = page.locator(
+    '.reconstruction-history-row[data-reconstruction-status="quality_rejected"]',
+  )
+  await expect(restoredRow).toBeVisible()
+  await expect(restoredRow.getByRole('status')).toHaveText('quality rejected')
+  await expect(restoredRow.locator('a')).toHaveCount(0)
+  await expect(restoredRow).toContainText('insufficient cheirality')
+  await expect(restoredRow.locator('.geometry-diagnostics')).toContainText(
+    `${(quality.positive_depth_support_ratio * 100).toFixed(1)}%`,
+  )
+  await expect(restoredRow.locator('.geometry-diagnostics')).toContainText(
+    `${(quality.second_inlier_hull_area_ratio * 100).toFixed(1)}% hull`,
+  )
+  expect(consoleErrors).toEqual([])
+  expect(pageErrors).toEqual([])
+  expect(failedApiResponses).toEqual([])
 }
 )
 

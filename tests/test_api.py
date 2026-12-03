@@ -76,8 +76,28 @@ def _image_package_bytes(*, image_count: int = 1, image_payload: bytes | None = 
     return archive_buffer.getvalue()
 
 
-def _synthetic_reconstruction_package_bytes() -> bytes:
-    scene = generate_synthetic_scene(seed=314159)
+def _synthetic_reconstruction_package_bytes(
+    *,
+    seed: int = 314159,
+    spatially_concentrated: bool = False,
+) -> bytes:
+    scene = generate_synthetic_scene(seed=seed)
+    image_payloads = {
+        index: render_synthetic_scene_bytes(scene, index)
+        for index in (1, 2)
+    }
+    if spatially_concentrated:
+        import numpy as np
+
+        for index, payload in image_payloads.items():
+            with Image.open(BytesIO(payload)) as source_image:
+                pixels = np.asarray(source_image.convert("RGB"), dtype=np.uint8).copy()
+            fill = np.median(pixels[:250, :350], axis=(0, 1)).astype(np.uint8)
+            pixels[250:, :, :] = fill
+            pixels[:, 350:, :] = fill
+            image_buffer = BytesIO()
+            Image.fromarray(pixels).save(image_buffer, format="PNG")
+            image_payloads[index] = image_buffer.getvalue()
     frames = tuple(
         ImageFrameMetadata(
             frame_id=f"frame-{index}",
@@ -121,8 +141,8 @@ def _synthetic_reconstruction_package_bytes() -> bytes:
     archive_buffer = BytesIO()
     with ZipFile(archive_buffer, "w") as archive:
         archive.writestr("manifest.json", manifest.model_dump_json())
-        archive.writestr("media/frame-1.png", render_synthetic_scene_bytes(scene, 1))
-        archive.writestr("media/frame-2.png", render_synthetic_scene_bytes(scene, 2))
+        archive.writestr("media/frame-1.png", image_payloads[1])
+        archive.writestr("media/frame-2.png", image_payloads[2])
     return archive_buffer.getvalue()
 
 
@@ -485,7 +505,8 @@ def test_corrupt_reconstruction_payload_returns_failed_not_insufficient_data(tmp
 
 
 def test_successful_reconstruction_artifacts_download_and_reject_failed_runs(tmp_path):
-    client = TestClient(create_app(tmp_path / "application"))
+    storage_root = tmp_path / "application"
+    client = TestClient(create_app(storage_root))
     dataset_id = client.post(
         "/api/datasets",
         json={"dataset_id": "artifact-test", "name": "Artifact test"},
@@ -517,7 +538,27 @@ def test_successful_reconstruction_artifacts_download_and_reject_failed_runs(tmp
     successful_run = response.json()
     assert successful_run["result"]["status"] == "succeeded"
     assert len(successful_run["result"]["artifacts"]) == 2
+    quality = successful_run["result"]["quality"]
+    assert quality["essential_matrix_inlier_count"] >= quality["geometric_inlier_count"]
+    assert quality["pose_support_ratio"] >= 0.60
+    assert quality["positive_depth_support_ratio"] >= 0.60
+    assert quality["first_inlier_spatial_bin_count"] >= 6
+    assert quality["second_inlier_spatial_bin_count"] >= 6
+    assert quality["first_inlier_hull_area_ratio"] >= 0.25
+    assert quality["second_inlier_hull_area_ratio"] >= 0.25
     run_id = successful_run["run_id"]
+    saved_runs = client.get(
+        f"/api/datasets/{dataset_id}/reconstruction/runs"
+    ).json()
+    saved_run = next(item for item in saved_runs if item["run_id"] == run_id)
+    assert saved_run["status"] == "succeeded"
+    assert saved_run["result"]["quality"] == quality
+    reopened_client = TestClient(create_app(storage_root))
+    reloaded = reopened_client.get(
+        f"/api/datasets/{dataset_id}/reconstruction/runs"
+    ).json()
+    reloaded_run = next(item for item in reloaded if item["run_id"] == run_id)
+    assert reloaded_run["result"]["quality"] == quality
     artifact_store = tmp_path / "application" / "reconstruction-artifacts" / dataset_id
 
     import hashlib
@@ -573,6 +614,109 @@ def test_successful_reconstruction_artifacts_download_and_reject_failed_runs(tmp
         f"/api/datasets/{dataset_id}/reconstruction/runs/missing/artifacts/{'0' * 64}"
     )
     assert missing.status_code == 404
+
+
+def test_false_pose_is_quality_rejected_and_diagnostics_survive_sqlite_reload(tmp_path):
+    import pytest
+
+    cv2 = pytest.importorskip("cv2")
+    cv2.setRNGSeed(123456)
+    storage_root = tmp_path / "application"
+    client = TestClient(create_app(storage_root))
+    dataset_id = client.post(
+        "/api/datasets",
+        json={"dataset_id": "false-pose", "name": "False pose"},
+    ).json()["dataset_id"]
+    imported = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=_synthetic_reconstruction_package_bytes(seed=161803),
+        headers={"content-type": "application/zip"},
+    )
+    assert imported.status_code == 200
+    selection = {
+        "dataset_id": dataset_id,
+        "image_observation_ids": ["frame-1", "frame-2"],
+        "calibration_observation_id": "calibration-synthetic",
+    }
+
+    response = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/run",
+        json=selection,
+    )
+    assert response.status_code == 200
+    run = response.json()
+    result = run["result"]
+    assert result["status"] == "quality_rejected"
+    assert run["run_id"]
+    assert result["points"] == []
+    assert result["artifacts"] == []
+    assert result["quality"]["essential_matrix_inlier_count"] == 263
+    assert result["quality"]["pose_support_ratio"] == pytest.approx(123 / 263)
+    assert result["quality"]["positive_depth_support_ratio"] == pytest.approx(123 / 263)
+    assert result["quality"]["first_inlier_spatial_bin_count"] == 10
+    assert result["quality"]["second_inlier_spatial_bin_count"] == 10
+    assert result["quality"]["first_inlier_hull_area_ratio"] == pytest.approx(0.212, abs=0.001)
+    assert result["quality"]["second_inlier_hull_area_ratio"] == pytest.approx(0.219, abs=0.001)
+    assert {issue["reason"] for issue in result["issues"]} >= {
+        "insufficient_cheirality",
+        "degenerate_geometry",
+    }
+
+    artifact = client.get(
+        f"/api/datasets/{dataset_id}/reconstruction/runs/{run['run_id']}/artifacts/{'0' * 64}"
+    )
+    assert artifact.status_code == 409
+
+    for api_client in (
+        client,
+        TestClient(create_app(storage_root)),
+    ):
+        saved = api_client.get(
+            f"/api/datasets/{dataset_id}/reconstruction/runs"
+        ).json()
+        persisted = next(item for item in saved if item["run_id"] == run["run_id"])
+        assert persisted["status"] == "quality_rejected"
+        assert persisted["result"]["status"] == "quality_rejected"
+        assert persisted["result"]["quality"] == result["quality"]
+        assert persisted["result"]["issues"] == result["issues"]
+        assert persisted["result"]["artifacts"] == []
+
+
+def test_spatially_concentrated_reconstruction_is_quality_rejected_at_api(tmp_path):
+    import pytest
+
+    cv2 = pytest.importorskip("cv2")
+    cv2.setRNGSeed(123456)
+    client = TestClient(create_app(tmp_path / "application"))
+    dataset_id = client.post(
+        "/api/datasets",
+        json={"dataset_id": "spatially-concentrated", "name": "Spatially concentrated"},
+    ).json()["dataset_id"]
+    imported = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=_synthetic_reconstruction_package_bytes(spatially_concentrated=True),
+        headers={"content-type": "application/zip"},
+    )
+    assert imported.status_code == 200
+
+    response = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/run",
+        json={
+            "dataset_id": dataset_id,
+            "image_observation_ids": ["frame-1", "frame-2"],
+            "calibration_observation_id": "calibration-synthetic",
+        },
+    )
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["status"] == "quality_rejected"
+    assert result["points"] == []
+    assert result["artifacts"] == []
+    assert result["quality"]["first_inlier_spatial_bin_count"] < 6
+    assert result["quality"]["second_inlier_spatial_bin_count"] < 6
+    assert result["quality"]["first_inlier_hull_area_ratio"] < 0.25
+    assert result["quality"]["second_inlier_hull_area_ratio"] < 0.25
+    assert any(issue["reason"] == "degenerate_geometry" for issue in result["issues"])
 
 
 def test_reconstruction_artifact_route_rejects_corrupt_payload(tmp_path):

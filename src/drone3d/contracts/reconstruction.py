@@ -233,12 +233,32 @@ class ReconstructionQuality(ContractModel):
     mutual_match_count: int | None = Field(default=None, ge=0)
     spatial_distribution_bins: int | None = Field(default=None, ge=0)
     homography_inlier_ratio: float | None = Field(default=None, ge=0, le=1)
+    essential_matrix_inlier_count: int | None = Field(default=None, ge=0)
+    pose_support_ratio: float | None = Field(default=None, ge=0, le=1)
+    positive_depth_support_ratio: float | None = Field(default=None, ge=0, le=1)
+    first_inlier_spatial_bin_count: int | None = Field(default=None, ge=0)
+    second_inlier_spatial_bin_count: int | None = Field(default=None, ge=0)
+    first_inlier_hull_area_ratio: float | None = Field(default=None, ge=0, le=1)
+    second_inlier_hull_area_ratio: float | None = Field(default=None, ge=0, le=1)
 
     @field_validator("median_reprojection_error_px", "median_parallax_degrees")
     @classmethod
     def finite_optional_metrics(cls, value: float | None) -> float | None:
         if value is not None and not isfinite(value):
             raise ValueError("reconstruction quality metrics must be finite")
+        return value
+
+    @field_validator(
+        "homography_inlier_ratio",
+        "pose_support_ratio",
+        "positive_depth_support_ratio",
+        "first_inlier_hull_area_ratio",
+        "second_inlier_hull_area_ratio",
+    )
+    @classmethod
+    def finite_optional_ratios(cls, value: float | None) -> float | None:
+        if value is not None and not isfinite(value):
+            raise ValueError("reconstruction quality ratios must be finite")
         return value
 
 

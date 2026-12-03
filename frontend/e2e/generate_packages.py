@@ -45,10 +45,10 @@ def write_package(
                 archive.writestr(f"media/frame-{index}.png", image_bytes)
 
 
-def write_synthetic_reconstruction_package(path: Path) -> None:
+def write_synthetic_reconstruction_package(path: Path, *, seed: int = 314159) -> None:
     from drone3d.datasets.synthetic_reconstruction import generate_synthetic_scene, render_synthetic_scene_bytes
 
-    scene = generate_synthetic_scene(seed=314159)
+    scene = generate_synthetic_scene(seed=seed)
     manifest = {
         "format": "drone3d.dataset",
         "format_version": "1.0",
@@ -122,6 +122,10 @@ def main(output_directory: Path) -> None:
     write_package(output_directory / "alternate-image.zip", frame_id="alternate-frame")
     write_package(output_directory / "many-images.zip", image_count=502)
     write_synthetic_reconstruction_package(output_directory / "synthetic-reconstruction.zip")
+    write_synthetic_reconstruction_package(
+        output_directory / "synthetic-reconstruction-rejected.zip",
+        seed=161803,
+    )
     write_package(
         output_directory / "corrupt-image.zip",
         frame_id="corrupt-frame",

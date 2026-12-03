@@ -28,6 +28,7 @@ from drone3d.contracts.primitives import (
     TimestampSemantics,
 )
 from drone3d.contracts.reconstruction import (
+    ReconstructionFailureReason,
     ReconstructionInputSelection,
     ReconstructionStatus,
     ReconstructionImageSource,
@@ -39,6 +40,7 @@ from drone3d.datasets.synthetic_reconstruction import generate_synthetic_scene, 
 from drone3d.datasets.sfm import (
     SfmAlgorithm,
     SfmConfig,
+    _geometry_quality_issues,
     detect_and_match,
     decode_pixel_frame,
     require_sfm_dependencies,
@@ -192,6 +194,7 @@ def test_rendered_synthetic_pair_runs_real_orb_to_geometry_pipeline():
     assert geometry.triangulated_point_count >= 30
     assert geometry.median_parallax_degrees >= 1.0
     assert geometry.median_reprojection_error_px <= 2.0
+    assert not _geometry_quality_issues(geometry, SfmConfig())
     assert np.isfinite(geometry.rotation).all()
     assert np.isfinite(geometry.translation).all()
     assert abs(np.linalg.norm(geometry.translation) - 1.0) < 1e-9
@@ -249,10 +252,20 @@ def test_multi_seed_ground_truth_geometry_metrics():
         assert positive_depth_ratio >= 0.95
         assert geometry.median_reprojection_error_px <= 2.0
         assert rotation_error_deg <= 5.0
-        assert min(translation_error_deg, translation_error_abs_deg) <= 20.0
-        assert 0 < point_scale < 1
-        assert point_rmse <= 0.08
-        assert point_p95 <= 0.13
+        if seed == 161803:
+            assert min(translation_error_deg, translation_error_abs_deg) > 20.0
+            quality_issues = _geometry_quality_issues(geometry, SfmConfig())
+            assert ReconstructionFailureReason.INSUFFICIENT_CHEIRALITY in {
+                item.reason for item in quality_issues
+            }
+            assert geometry.essential_matrix_inlier_count == 263
+            assert geometry.positive_depth_support_ratio < 0.60
+        else:
+            assert min(translation_error_deg, translation_error_abs_deg) <= 20.0
+            assert 0 < point_scale < 1
+            assert point_rmse <= 0.08
+            assert point_p95 <= 0.13
+            assert not _geometry_quality_issues(geometry, SfmConfig())
 
         measurements.append({
             "seed": seed,
@@ -267,6 +280,118 @@ def test_multi_seed_ground_truth_geometry_metrics():
         })
 
     print("GROUND_TRUTH_METRICS=" + repr(measurements))
+
+
+def test_spatially_concentrated_correspondences_are_rejected():
+    scene, pair = _pair(__import__("pathlib").Path("."))
+    first = cv2.cvtColor(np.asarray(Image.open(BytesIO(render_synthetic_scene_bytes(scene, 1))).convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+    second = cv2.cvtColor(np.asarray(Image.open(BytesIO(render_synthetic_scene_bytes(scene, 2))).convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+    matches, diagnostics = detect_and_match(
+        first,
+        second,
+        maximum_features=1200,
+        ratio_threshold=0.75,
+    )
+    concentrated_matches = [
+        match
+        for match in matches
+        if diagnostics.first_keypoints[match[0]].pt[0] < first.shape[1] / 2
+        and diagnostics.first_keypoints[match[0]].pt[1] < first.shape[0] / 2
+    ]
+    geometry = run_calibrated_geometry(
+        first,
+        second,
+        diagnostics.first_keypoints,
+        diagnostics.second_keypoints,
+        concentrated_matches,
+        pair.calibration,
+        SfmConfig(),
+    )
+
+    assert geometry.geometric_inlier_count >= 30
+    assert geometry.inlier_ratio >= 0.30
+    assert geometry.triangulated_point_count >= 30
+    assert geometry.median_parallax_degrees >= 1.0
+    assert geometry.median_reprojection_error_px <= 2.0
+    assert min(
+        geometry.first_inlier_hull_area_ratio,
+        geometry.second_inlier_hull_area_ratio,
+    ) < SfmConfig().minimum_inlier_hull_area_ratio
+    assert ReconstructionFailureReason.DEGENERATE_GEOMETRY in {
+        item.reason for item in _geometry_quality_issues(geometry, SfmConfig())
+    }
+
+
+def test_seeded_ratio_threshold_matrix():
+    rows = []
+    _, pair = _pair(__import__("pathlib").Path("."))
+    for seed in (314159, 271828, 161803, 57721):
+        scene = generate_synthetic_scene(seed=seed)
+        first = cv2.cvtColor(np.asarray(Image.open(BytesIO(render_synthetic_scene_bytes(scene, 1))).convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+        second = cv2.cvtColor(np.asarray(Image.open(BytesIO(render_synthetic_scene_bytes(scene, 2))).convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+        ground_truth_rotation = scene.camera2_rotation_world.T
+        ground_truth_translation = -(scene.camera2_rotation_world.T @ scene.camera2_translation_world)
+        ground_truth_translation /= np.linalg.norm(ground_truth_translation)
+
+        for ratio_threshold in (0.75, 0.70, 0.65, 0.60):
+            matches, diagnostics = detect_and_match(
+                first,
+                second,
+                maximum_features=1200,
+                ratio_threshold=ratio_threshold,
+            )
+            cv2.setRNGSeed(123456)
+            geometry = run_calibrated_geometry(
+                first,
+                second,
+                diagnostics.first_keypoints,
+                diagnostics.second_keypoints,
+                matches,
+                pair.calibration,
+                SfmConfig(),
+            )
+            recovered_rotation = np.asarray(geometry.rotation)
+            relative_rotation = recovered_rotation @ ground_truth_rotation.T
+            rotation_error = float(np.degrees(np.arccos(np.clip(
+                (np.trace(relative_rotation) - 1.0) / 2.0,
+                -1.0,
+                1.0,
+            ))))
+            translation_error = float(np.degrees(np.arccos(np.clip(
+                abs(float(np.asarray(geometry.translation) @ ground_truth_translation)),
+                -1.0,
+                1.0,
+            ))))
+            quality_issues = _geometry_quality_issues(geometry, SfmConfig())
+            expected_rejection = seed == 161803 and ratio_threshold == 0.75
+            assert bool(quality_issues) is expected_rejection
+            rows.append({
+                "seed": seed,
+                "ratio": ratio_threshold,
+                "tentative": len(matches),
+                "essential_inliers": geometry.essential_matrix_inlier_count,
+                "essential_ratio": round(geometry.essential_matrix_inlier_count / len(matches), 3),
+                "pose_inliers": geometry.geometric_inlier_count,
+                "pose_ratio": round(geometry.inlier_ratio, 3),
+                "homography_ratio": round(geometry.homography_inlier_ratio, 3),
+                "rotation_error_deg": round(rotation_error, 2),
+                "translation_error_deg": round(translation_error, 2),
+                "positive_depth_ratio": round(geometry.positive_depth_support_ratio, 3),
+                "parallax_deg": round(geometry.median_parallax_degrees, 3),
+                "reprojection_px": round(geometry.median_reprojection_error_px, 4),
+                "points": geometry.triangulated_point_count,
+                "first_view_bins_hull": (
+                    geometry.first_inlier_spatial_bin_count,
+                    round(geometry.first_inlier_hull_area_ratio, 3),
+                ),
+                "second_view_bins_hull": (
+                    geometry.second_inlier_spatial_bin_count,
+                    round(geometry.second_inlier_hull_area_ratio, 3),
+                ),
+                "rejected": expected_rejection,
+            })
+
+    print("RATIO_THRESHOLD_MATRIX=" + repr(rows))
 
 
 @pytest.mark.parametrize(
@@ -298,6 +423,7 @@ def test_sfm_is_stable_under_baseline_density_and_noise_variations(parameters):
     assert geometry.triangulated_point_count >= 30
     assert geometry.median_parallax_degrees >= 1.0
     assert geometry.median_reprojection_error_px <= 2.0
+    assert not _geometry_quality_issues(geometry, SfmConfig())
 
 
 def test_sfm_algorithm_run_persists_verified_success_artifacts(tmp_path):
@@ -358,6 +484,11 @@ def test_sfm_algorithm_run_persists_verified_success_artifacts(tmp_path):
     assert len(result.camera_poses) == 2
     assert all(pose.translation_scale == "unknown_relative" for pose in result.camera_poses)
     assert len(result.artifacts) == 2
+    assert result.quality is not None
+    assert result.quality.essential_matrix_inlier_count >= result.quality.geometric_inlier_count
+    assert result.quality.positive_depth_support_ratio >= SfmConfig().minimum_positive_depth_support_ratio
+    assert result.quality.first_inlier_hull_area_ratio >= SfmConfig().minimum_inlier_hull_area_ratio
+    assert result.quality.second_inlier_hull_area_ratio >= SfmConfig().minimum_inlier_hull_area_ratio
 
     for artifact in result.artifacts:
         assert artifact.sha256
