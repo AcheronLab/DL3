@@ -10,10 +10,11 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from drone3d.contracts.reconstruction import ReconstructionRunResult
 from drone3d.datasets.media import MediaProcessingResult
 from drone3d.datasets.quality import DatasetQualityReport
 
-_STATE_SCHEMA_VERSION = 2
+_STATE_SCHEMA_VERSION = 3
 
 
 class ApplicationStateError(RuntimeError):
@@ -66,6 +67,31 @@ class ApplicationResultStore:
                     "quality_reports",
                     {"report_id", "dataset_id", "profile", "created_at", "report_json"},
                 )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS reconstruction_runs ("
+                    "run_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+                    "created_at TEXT NOT NULL, status TEXT NOT NULL, "
+                    "algorithm_id TEXT NOT NULL, result_json TEXT NOT NULL)"
+                )
+                self._validate_table(
+                    connection,
+                    "reconstruction_runs",
+                    {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
+                )
+                connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
+                connection.commit()
+            elif version == 2:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS reconstruction_runs ("
+                    "run_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+                    "created_at TEXT NOT NULL, status TEXT NOT NULL, "
+                    "algorithm_id TEXT NOT NULL, result_json TEXT NOT NULL)"
+                )
+                self._validate_table(
+                    connection,
+                    "reconstruction_runs",
+                    {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
+                )
                 connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
                 connection.commit()
             elif version != _STATE_SCHEMA_VERSION:
@@ -90,6 +116,11 @@ class ApplicationResultStore:
                     "quality_reports",
                     {"report_id", "dataset_id", "profile", "created_at", "report_json"},
                 )
+                self._validate_table(
+                    connection,
+                    "reconstruction_runs",
+                    {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
+                )
         except sqlite3.Error:
             connection.rollback()
             raise
@@ -108,6 +139,12 @@ class ApplicationResultStore:
             "CREATE TABLE quality_reports ("
             "report_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
             "profile TEXT NOT NULL, created_at TEXT NOT NULL, report_json TEXT NOT NULL)"
+        )
+        connection.execute(
+            "CREATE TABLE reconstruction_runs ("
+            "run_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, status TEXT NOT NULL, "
+            "algorithm_id TEXT NOT NULL, result_json TEXT NOT NULL)"
         )
 
     @staticmethod
@@ -201,6 +238,52 @@ class ApplicationResultStore:
                 ),
             )
         return report_id
+
+    def record_reconstruction(self, result: ReconstructionRunResult) -> str:
+        run_id = uuid4().hex
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO reconstruction_runs "
+                "(run_id, dataset_id, created_at, status, algorithm_id, result_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    result.dataset_id,
+                    created_at,
+                    result.status.value,
+                    result.algorithm_id,
+                    result.model_dump_json(),
+                ),
+            )
+        return run_id
+
+    def update_reconstruction(self, run_id: str, result: ReconstructionRunResult) -> None:
+        with self._transaction() as connection:
+            cursor = connection.execute(
+                "UPDATE reconstruction_runs SET status=?, algorithm_id=?, result_json=? WHERE run_id=?",
+                (result.status.value, result.algorithm_id, result.model_dump_json(), run_id),
+            )
+            if cursor.rowcount != 1:
+                raise ApplicationStateError("reconstruction run to update was not found")
+
+    def list_reconstruction_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT run_id, created_at, status, algorithm_id, result_json "
+                "FROM reconstruction_runs WHERE dataset_id=? ORDER BY created_at, run_id",
+                (dataset_id,),
+            ).fetchall()
+        return [
+            {
+                "run_id": row["run_id"],
+                "created_at": row["created_at"],
+                "status": row["status"],
+                "algorithm_id": row["algorithm_id"],
+                "result": json.loads(row["result_json"]),
+            }
+            for row in rows
+        ]
 
     def list_quality_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
         with self._connection() as connection:

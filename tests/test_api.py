@@ -342,6 +342,144 @@ def test_application_result_store_adds_quality_history_to_schema_version_one(tmp
     assert store.list_quality_for_dataset("any-dataset") == []
 
 
+def test_reconstruction_preflight_and_run_persist_failure_history(tmp_path):
+    storage_root = tmp_path / "application"
+    client = TestClient(create_app(storage_root))
+    dataset_id = client.post(
+        "/api/datasets",
+        json={"dataset_id": "reconstruction-test", "name": "Reconstruction test"},
+    ).json()["dataset_id"]
+    assert client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=_image_package_bytes(),
+        headers={"content-type": "application/zip"},
+    ).status_code == 200
+
+    selection = {
+        "dataset_id": dataset_id,
+        "image_observation_ids": ["frame-1", "frame-missing"],
+    }
+    preflight = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/preflight",
+        json=selection,
+    )
+    assert preflight.status_code == 200
+    assert preflight.json()["status"] == "insufficient_data"
+    assert preflight.json()["issues"][0]["reason"] == "missing_image"
+
+    run = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/run",
+        json=selection,
+    )
+    assert run.status_code == 200
+    assert run.json()["result"]["status"] == "insufficient_data"
+
+    history = client.get(f"/api/datasets/{dataset_id}/reconstruction/runs")
+    assert history.status_code == 200
+    assert len(history.json()) == 1
+    assert history.json()[0]["result"]["status"] == "insufficient_data"
+
+    reopened = TestClient(create_app(storage_root))
+    assert len(reopened.get(
+        f"/api/datasets/{dataset_id}/reconstruction/history"
+    ).json()) == 1
+
+
+def test_corrupt_reconstruction_payload_returns_failed_not_insufficient_data(tmp_path):
+    storage_root = tmp_path / "application"
+    client = TestClient(create_app(storage_root))
+    dataset_id = client.post(
+        "/api/datasets",
+        json={"dataset_id": "corrupt-reconstruction", "name": "Corrupt reconstruction"},
+    ).json()["dataset_id"]
+    assert client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=_image_package_bytes(
+            image_count=2,
+            image_payload=b"not an image",
+        ),
+        headers={"content-type": "application/zip"},
+    ).status_code == 200
+
+    selection = {
+        "dataset_id": dataset_id,
+        "image_observation_ids": ["frame-1", "frame-2"],
+    }
+    preflight = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/preflight",
+        json=selection,
+    )
+    assert preflight.status_code == 200
+    assert preflight.json()["status"] == "failed"
+    issue_reasons = {issue["reason"] for issue in preflight.json()["issues"]}
+    assert "decode_failure" in issue_reasons
+    assert "missing_calibration" in issue_reasons
+
+    run = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/run",
+        json=selection,
+    )
+    assert run.status_code == 200
+    assert run.json()["result"]["status"] == "failed"
+    assert run.json()["result"]["issues"][0]["reason"] == "decode_failure"
+
+
+def test_successful_reconstruction_artifacts_download_and_reject_failed_runs(tmp_path):
+    client = TestClient(create_app(tmp_path / "application"))
+    dataset_id = client.post(
+        "/api/datasets",
+        json={"dataset_id": "artifact-test", "name": "Artifact test"},
+    ).json()["dataset_id"]
+
+    package = _image_package_bytes(image_count=1)
+    assert client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=package,
+        headers={"content-type": "application/zip"},
+    ).status_code == 200
+
+    failed_selection = {
+        "dataset_id": dataset_id,
+        "image_observation_ids": ["frame-1", "frame-missing"],
+    }
+    failed_run = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/run",
+        json=failed_selection,
+    )
+    assert failed_run.status_code == 200
+    failed = failed_run.json()
+    failed_id = failed["run_id"]
+    denied = client.get(
+        f"/api/datasets/{dataset_id}/reconstruction/runs/{failed_id}/artifacts/{'0' * 64}"
+    )
+    assert denied.status_code == 409
+
+    missing = client.get(
+        f"/api/datasets/{dataset_id}/reconstruction/runs/missing/artifacts/{'0' * 64}"
+    )
+    assert missing.status_code == 404
+
+
+def test_reconstruction_artifact_route_rejects_corrupt_payload(tmp_path):
+    client = TestClient(create_app(tmp_path / "application"))
+    dataset_id = client.post(
+        "/api/datasets",
+        json={"dataset_id": "corrupt-artifact", "name": "Corrupt artifact"},
+    ).json()["dataset_id"]
+
+    artifact_store = tmp_path / "application" / "reconstruction-artifacts" / dataset_id
+    artifact_store.mkdir(parents=True)
+    digest = "a" * 64
+    corrupt_path = artifact_store / digest[:2] / digest
+    corrupt_path.parent.mkdir(parents=True)
+    corrupt_path.write_bytes(b"tampered")
+
+    missing_run = client.get(
+        f"/api/datasets/{dataset_id}/reconstruction/runs/missing-run/artifacts/{digest}"
+    )
+    assert missing_run.status_code == 404
+
+
 def test_application_result_store_rejects_unversioned_nonempty_database(tmp_path):
     database_path = tmp_path / "application-state.sqlite3"
     connection = sqlite3.connect(database_path)

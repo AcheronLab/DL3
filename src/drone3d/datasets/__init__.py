@@ -68,6 +68,12 @@ from .temporal import (
 )
 from .synchronization import MatchKind, SynchronizedGroup, iter_synchronized_groups
 from .sequences import FrameSequence, iter_frame_sequences
+from .reconstruction import (
+    NotImplementedReconstructionAlgorithm,
+    ReconstructionAlgorithm,
+    ReconstructionPreflight,
+    ReconstructionService,
+)
 from .quality import (
     AssessmentStatus,
     CheckSeverity,
@@ -164,6 +170,7 @@ __all__ = [
     "MediaProcessingStatus",
     "MediaSourceReference",
     "MissingPayloadError",
+    "NotImplementedReconstructionAlgorithm",
     "PayloadError",
     "PayloadIntegrityError",
     "PayloadReference",
@@ -176,6 +183,9 @@ __all__ = [
     "QualityError",
     "QualityProfile",
     "ReadinessRequirement",
+    "ReconstructionAlgorithm",
+    "ReconstructionPreflight",
+    "ReconstructionService",
     "StagedPayload",
     "StoredObservation",
     "UnsafePayloadPathError",

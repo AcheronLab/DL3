@@ -1,0 +1,310 @@
+import { expect, test } from '@playwright/test'
+import { join } from 'node:path'
+
+function packagePath(name: string): string {
+  const directory = process.env.DRONE3D_E2E_FIXTURES
+  if (!directory) throw new Error('DRONE3D_E2E_FIXTURES is not configured')
+  return join(directory, name)
+}
+
+async function createDataset(page: import('@playwright/test').Page, name: string) {
+  await page.getByLabel('Dataset name').fill(name)
+  await page.getByRole('button', { name: 'Create dataset' }).click()
+  await expect(page.getByRole('heading', { name })).toBeVisible()
+}
+
+test.describe.configure({ mode: 'serial' })
+
+test('real dataset, image, quality, processing, and persistence workflow', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = []
+  const pageErrors: string[] = []
+  const failedApiResponses: string[] = []
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(message.text())
+  })
+  page.on('pageerror', (error) => pageErrors.push(error.message))
+  page.on('response', (response) => {
+    if (response.url().includes('/api/') && response.status() >= 400) {
+      failedApiResponses.push(`${response.status()} ${response.url()}`)
+    }
+  })
+
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: 'Start with a dataset' })).toBeVisible()
+  await expect(page.getByLabel('Active dataset')).toBeDisabled()
+
+  const validName = `acceptance-valid-${Date.now()}`
+  await page.route('**/api/datasets', async (route) => {
+    if (route.request().method() === 'POST') await new Promise((resolve) => setTimeout(resolve, 400))
+    await route.continue()
+  })
+  await page.getByLabel('Dataset name').fill(validName)
+  const createButton = page.getByRole('button', { name: 'Create dataset' })
+  await createButton.click()
+  await expect(page.getByRole('button', { name: 'Creating…' })).toBeDisabled()
+  await expect(page.getByRole('heading', { name: validName })).toBeVisible()
+  await page.unroute('**/api/datasets')
+
+  await page.getByLabel('Interchange ZIP package').setInputFiles(packagePath('valid-image.zip'))
+  await page.getByRole('button', { name: 'Import into selected dataset' }).click()
+  await expect(page.getByRole('status')).toContainText('Imported 1 observations and 1 payloads')
+
+  await page.getByRole('button', { name: 'Observations', exact: true }).click()
+  await expect(page.getByRole('button', { name: /frame-1/ })).toBeVisible()
+  await page.getByRole('button', { name: /frame-1/ }).click()
+  const preview = page.getByRole('img', { name: 'Image observation frame-1' })
+  await expect(preview).toBeVisible()
+  await expect(preview).toHaveJSProperty('naturalWidth', 2)
+  await expect(preview).toHaveJSProperty('naturalHeight', 2)
+  await expect(page.getByLabel('Dataset observations')).toBeVisible()
+
+  await page.getByRole('button', { name: 'Quality & preflight', exact: true }).click()
+  await page.route(/\/quality\?/, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await route.continue()
+  })
+  await page.getByRole('button', { name: 'Run quality assessment' }).click()
+  await expect(page.getByRole('button', { name: 'Assessing…' })).toBeDisabled()
+  await expect(page.getByText('Assessment checks')).toBeVisible()
+  await expect(page.getByText('PROFILE READINESS')).toBeVisible()
+  await expect(page.locator('.quality-panel .panel-heading .status')).toHaveText(/warning|pass|fail/i)
+  await page.unroute(/\/quality\?/)
+  expect(failedApiResponses).toEqual([])
+
+  await page.getByRole('button', { name: 'Observations', exact: true }).click()
+  const processButton = page.getByRole('button', { name: 'Decode image and save result' })
+  await page.route(/\/process\?/, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await route.continue()
+  })
+  await processButton.click()
+  await expect(page.getByRole('button', { name: 'Verifying & decoding…' })).toBeDisabled()
+  await expect(page.getByRole('heading', { name: 'Image processing runs' })).toBeVisible()
+  await expect(page.locator('.run-card .status-succeeded')).toHaveText('succeeded')
+  await expect(page.getByText('2 × 2 RGB8')).toBeVisible()
+  await page.unroute(/\/process\?/)
+
+  await page.reload()
+  await page.getByRole('button', { name: 'Processing results', exact: true }).click()
+  await expect(page.locator('.run-card .status-succeeded')).toHaveCount(1)
+  await page.getByRole('button', { name: 'Quality & preflight', exact: true }).click()
+  await expect(page.getByText('Assessment checks')).toBeVisible()
+  expect(consoleErrors).toEqual([])
+
+  await page.getByRole('button', { name: 'Overview' }).click()
+  const corruptName = `acceptance-corrupt-${Date.now()}`
+  await createDataset(page, corruptName)
+  await page.getByLabel('Interchange ZIP package').setInputFiles(packagePath('corrupt-image.zip'))
+  await page.getByRole('button', { name: 'Import into selected dataset' }).click()
+  await expect(page.getByRole('status')).toContainText('Imported 1 observations and 1 payloads')
+  await page.getByRole('button', { name: 'Observations', exact: true }).click()
+  await expect(page.locator('.image-preview [role="alert"]')).toContainText(/corrupt|decode/i)
+  await page.getByRole('button', { name: 'Decode image and save result' }).click()
+  await expect(page.locator('.alert-error')).toContainText(/corrupt|decode/i)
+  await page.getByRole('button', { name: 'Processing results', exact: true }).click()
+  await expect(page.locator('.run-card .status-failed')).toHaveText('failed')
+  await expect(page.locator('.run-card .inline-error')).toBeVisible()
+
+  await page.reload()
+  await page.getByLabel('Active dataset').selectOption({ label: corruptName })
+  await page.getByRole('button', { name: 'Processing results', exact: true }).click()
+  await expect(page.locator('.run-card .status-failed')).toHaveCount(1)
+  expect(consoleErrors).toHaveLength(2)
+  expect(consoleErrors.every((message) => message.includes('415'))).toBe(true)
+  expect(pageErrors).toEqual([])
+  expect(failedApiResponses.filter((response) => !response.startsWith('415 '))).toEqual([])
+})
+
+test('invalid packages, empty datasets, missing observations, and API recovery are visible', async ({
+  page,
+}) => {
+  await page.goto('/')
+  const emptyName = `acceptance-empty-${Date.now()}`
+  await createDataset(page, emptyName)
+  await page.getByRole('button', { name: 'Observations', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'No observations imported' })).toBeVisible()
+
+  await page.getByRole('button', { name: 'Overview' }).click()
+  await page.getByLabel('Interchange ZIP package').setInputFiles(packagePath('invalid-package.zip'))
+  await page.getByRole('button', { name: 'Import into selected dataset' }).click()
+  await expect(page.getByRole('alert')).toContainText(/valid supported ZIP/i)
+
+  const datasetId = await page.getByLabel('Active dataset').inputValue()
+  const missing = await page.request.get(
+    `/api/datasets/${datasetId}/observations/not-present/media?kind=image_frame`,
+  )
+  expect(missing.status()).toBe(404)
+
+  await page.route('**/quality/history', (route) => route.abort())
+  await page.reload()
+  await expect(page.getByRole('alert')).toContainText(/failed to fetch|network/i)
+  await page.unroute('**/quality/history')
+  await page.reload()
+  await page.getByLabel('Active dataset').selectOption(datasetId)
+  await page.getByRole('button', { name: 'Observations', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'No observations imported' })).toBeVisible()
+})
+
+test('network interruption on startup gives feedback and recovers on reload', async ({
+  page,
+}) => {
+  await page.route('**/api/datasets', (route) => route.abort())
+  await page.goto('/')
+  await expect(page.getByRole('alert')).toContainText(/failed to fetch|network/i)
+  await page.unroute('**/api/datasets')
+  await page.reload()
+  await expect(page.getByLabel('Active dataset')).toBeEnabled()
+})
+
+test('observation pagination appends the remaining server page', async ({ page }) => {
+  await page.goto('/')
+  const datasetName = `acceptance-pagination-${Date.now()}`
+  await createDataset(page, datasetName)
+  await page.getByLabel('Interchange ZIP package').setInputFiles(packagePath('many-images.zip'))
+  await page.getByRole('button', { name: 'Import into selected dataset' }).click()
+  await expect(page.getByRole('status')).toContainText('Imported 502 observations')
+  await page.getByRole('button', { name: 'Observations', exact: true }).click()
+  await expect(page.getByText('500 loaded')).toBeVisible()
+  const loadMore = page.getByRole('button', { name: 'Load more observations' })
+  await loadMore.click()
+  await expect(page.getByText('502 loaded')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'frame-502' })).toBeVisible()
+})
+
+test('switching datasets during a delayed response cannot show stale observations', async ({
+  page,
+}) => {
+  await page.goto('/')
+  const firstName = `acceptance-switch-first-${Date.now()}`
+  await createDataset(page, firstName)
+  await page.getByLabel('Interchange ZIP package').setInputFiles(packagePath('valid-image.zip'))
+  await page.getByRole('button', { name: 'Import into selected dataset' }).click()
+  await expect(page.getByRole('status')).toContainText('Imported 1 observations')
+  const firstId = await page.getByLabel('Active dataset').inputValue()
+
+  await page.getByRole('button', { name: 'Overview' }).click()
+  const secondName = `acceptance-switch-second-${Date.now()}`
+  await createDataset(page, secondName)
+  await page.getByLabel('Interchange ZIP package').setInputFiles(packagePath('alternate-image.zip'))
+  await page.getByRole('button', { name: 'Import into selected dataset' }).click()
+  await expect(page.getByRole('status')).toContainText('Imported 1 observations')
+  const secondId = await page.getByLabel('Active dataset').inputValue()
+
+  await page.getByRole('button', { name: 'Overview' }).click()
+  await page.getByRole('button', { name: 'Observations', exact: true }).click()
+  const delayedResponse = page.waitForRequest(
+    (request) =>
+      request.url().includes(`/api/datasets/${firstId}`) &&
+      request.method() === 'GET',
+  )
+  let releaseFirstResponse: (() => void) | undefined
+  await page.route(`**/api/datasets/${firstId}`, async (route) => {
+    await new Promise<void>((resolve) => {
+      releaseFirstResponse = resolve
+    })
+    await route.continue()
+  })
+  await page.getByLabel('Active dataset').selectOption(firstId)
+  await delayedResponse
+  await expect.poll(() => Boolean(releaseFirstResponse)).toBe(true)
+  await page.getByLabel('Active dataset').selectOption(secondId)
+  await expect(page.getByRole('heading', { name: 'alternate-frame' })).toBeVisible()
+  releaseFirstResponse?.()
+  await expect(page.getByRole('heading', { name: 'alternate-frame' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'frame-1' })).toHaveCount(0)
+  await page.unroute(`**/api/datasets/${firstId}`)
+})
+
+test('successful synthetic two-view reconstruction persists and exposes artifacts', async ({
+  page,
+}) => {
+  await page.goto('/')
+  const name = `acceptance-sfm-${Date.now()}`
+  await createDataset(page, name)
+  await page.getByLabel('Interchange ZIP package').setInputFiles(packagePath('synthetic-reconstruction.zip'))
+  await page.getByRole('button', { name: 'Import into selected dataset' }).click()
+  await expect(page.getByRole('status')).toContainText('Imported 3 observations and 2 payloads')
+
+  await page.getByRole('button', { name: 'Processing results', exact: true }).click()
+  await page.getByRole('button', { name: 'Run reconstruction preflight' }).click()
+
+  await expect(page.getByText('succeeded', { exact: true })).toBeVisible()
+  await expect(page.getByText('281 points · 2 artifacts', { exact: true })).toBeVisible()
+  await expect(page.getByText(/1200 \/ 1200 features · 1200 candidates · 281 inliers · 281 points/)).toBeVisible()
+  await expect(page.getByText(/unknown relative scale/)).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Download manifest' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Download PLY' })).toBeVisible()
+  await page.reload()
+  await page.getByLabel('Active dataset').selectOption({ label: name })
+  await page.getByRole('button', { name: 'Processing results', exact: true }).click()
+  await expect(page.getByText(/Reconstruction history/)).toBeVisible()
+  await expect(page.getByText('281 points · 2 artifacts', { exact: true })).toBeVisible()
+  await expect(page.getByText(/unknown relative scale/)).toBeVisible()
+}
+)
+
+test('layout, labels, and keyboard focus are usable at requested viewports', async ({
+  page,
+}) => {
+  await page.goto('/')
+  const firstName = `acceptance-responsive-first-${Date.now()}`
+  await createDataset(page, firstName)
+  await page.getByLabel('Interchange ZIP package').setInputFiles(packagePath('valid-image.zip'))
+  await page.getByRole('button', { name: 'Import into selected dataset' }).click()
+  await expect(page.getByRole('status')).toContainText('Imported 1 observations')
+  const firstId = await page.getByLabel('Active dataset').inputValue()
+
+  await page.getByRole('button', { name: 'Overview' }).click()
+  const secondName = `acceptance-responsive-second-${Date.now()}`
+  await createDataset(page, secondName)
+  const secondId = await page.getByLabel('Active dataset').inputValue()
+  expect(firstId).not.toBe(secondId)
+
+  await page.setViewportSize({ width: 375, height: 812 })
+  const datasetSelect = page.getByLabel('Active dataset')
+  await expect(datasetSelect).toBeVisible()
+  await datasetSelect.selectOption(firstId)
+  await page.getByRole('button', { name: 'Observations', exact: true }).click()
+  const observationRow = page.getByRole('button', { name: /frame-1/ })
+  await expect(observationRow).toBeVisible()
+  await datasetSelect.selectOption(secondId)
+  await expect(page.getByRole('heading', { name: 'No observations imported' })).toBeVisible()
+  await datasetSelect.selectOption(firstId)
+  await expect(observationRow).toBeVisible()
+  await observationRow.click()
+
+  for (const viewport of [
+    { width: 375, height: 812 },
+    { width: 768, height: 1024 },
+    { width: 1440, height: 900 },
+  ]) {
+    await page.setViewportSize(viewport)
+    await page.getByRole('button', { name: 'Overview' }).click()
+    await expect(datasetSelect).toBeVisible()
+    await expect(page.getByLabel('Dataset name')).toBeVisible()
+    await expect(page.getByLabel('Interchange ZIP package')).toBeVisible()
+    await page.getByRole('button', { name: 'Observations', exact: true }).click()
+    const preview = page.getByRole('img', { name: 'Image observation frame-1' })
+    await expect(preview).toBeVisible()
+    const previewBounds = await page.locator('.image-preview').boundingBox()
+    expect(previewBounds).not.toBeNull()
+    expect(previewBounds!.x + previewBounds!.width).toBeLessThanOrEqual(viewport.width)
+
+    const dimensions = await page.evaluate(() => ({
+      clientWidth: document.documentElement.clientWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+    }))
+    expect(dimensions.scrollWidth, `horizontal overflow at ${viewport.width}px`).toBeLessThanOrEqual(
+      dimensions.clientWidth,
+    )
+    await expect(page.getByRole('navigation', { name: 'Dataset navigation' })).toBeVisible()
+    await page.keyboard.press('Tab')
+    const focusStyle = await page.evaluate(() => {
+      const active = document.activeElement
+      return active ? getComputedStyle(active).outlineStyle : ''
+    })
+    expect(focusStyle).toBe('solid')
+  }
+})

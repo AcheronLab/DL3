@@ -16,7 +16,7 @@ The local application supports:
    payload references, and supported PNG/JPEG previews.
 4. Running the existing dataset-quality checks with general, image-sequence,
    image+IMU, or pose-analysis readiness profiles.
-5. Running Pillow-backed still-image decoding and reopening saved quality
+5. Running Pillow-backed still-image decoding and, with the optional `sfm` extra, calibrated CPU two-view Sparse SfM, reopening saved quality, and downloading verified JSON/PLY reconstruction artifacts
    assessments and processing metadata without changing original dataset files.
 
 Quality and integrity reports do not establish reconstruction, SLAM, or
@@ -26,11 +26,14 @@ implemented offline workflow.
 
 ## Developer setup
 
-Python 3.12 is required. Install the project and its test tools plus the
-approved optional Pillow media extra:
+Python 3.12.x and Poetry 2.x are required (verified with Python 3.12.3 and
+Poetry 2.5.2). When more than one Python version is installed, select the
+supported interpreter and install the project, test tools, and approved
+optional Pillow media extra:
 
 ```bash
-poetry install --with dev --extras media
+poetry env use 3.12
+poetry install --with dev --extras "media sfm"
 ```
 
 Install the frontend dependencies from the existing npm lockfile:
@@ -41,6 +44,26 @@ npm --prefix frontend ci
 
 The locked frontend build toolchain requires Node.js `^20.19.0` or
 `>=22.12.0`.
+The native smoke-test target requires CMake 3.20 or newer and a C++20 compiler
+(verified with CMake 3.28.3 and GCC 13.3.0).
+
+Install the pinned Playwright Chromium browser for real-browser acceptance
+tests:
+
+```bash
+npm --prefix frontend exec -- playwright install chromium
+```
+
+On Linux hosts missing browser system libraries, install them with
+`npm --prefix frontend exec -- playwright install --with-deps chromium`.
+Run the end-to-end suite from the repository root with:
+
+```bash
+npm --prefix frontend run test:e2e
+```
+
+The suite starts the real API with an isolated temporary data directory and
+removes its fixtures and results when it finishes.
 
 ## Run the application
 
@@ -107,13 +130,19 @@ package schema and storage semantics.
 poetry check --lock
 poetry run pytest -q
 poetry run python -m compileall -q src/drone3d tests
+npm --prefix frontend ci
 npm --prefix frontend run build
+npm --prefix frontend audit
+npm --prefix frontend run test:e2e
+cmake -S cpp -B /tmp/drone3d-cpp-build -DCMAKE_BUILD_TYPE=Debug
+cmake --build /tmp/drone3d-cpp-build --parallel 2
+ctest --test-dir /tmp/drone3d-cpp-build --output-on-failure
 git diff --check
 ```
 
-The frontend currently has a production TypeScript/Vite build check; no
-browser-test framework or browser binary is configured. Python API integration
-tests exercise create/import/inspect/quality/decode/result-reopen workflows offline.
+The frontend has a production TypeScript/Vite build check and a Playwright
+Chromium end-to-end suite. Python API integration tests also exercise
+create/import/inspect/quality/decode/result-reopen workflows offline.
 Verification runs and known limitations are recorded in
 [docs/TEST_HISTORY.md](docs/TEST_HISTORY.md).
 

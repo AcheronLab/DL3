@@ -4,6 +4,13 @@
 **Scope:** Phase 0 only — no implementation or dependency installation performed  
 **Date:** 2026-12-01
 
+> Historical proposal, not a current repository inventory. The statements
+> below that the workspace was empty and that paths/frameworks were selected
+> describe the Phase 0 snapshot. Subsequent implementation uses the repository
+> layout and narrower offline feature set documented in `README.md` and
+> `IMPLEMENTATION_PLAN.md`; proposed React Three Fiber, model, drone, and
+> reconstruction components are not thereby implemented.
+
 ## 1. Executive decision
 
 Build DRONE LAB 3.0 as a modular monorepo with:

@@ -209,6 +209,14 @@ def test_trajectory_evaluation_rejects_degenerate_and_empty_paths():
     collapsed = [_position(1, 1, 1)] * 4
     with pytest.raises(ValueError, match="nonconstant"):
         evaluate_trajectory(collinear, collapsed)
+    zero_length = [_position(0, 0, 0)] * 3
+    with pytest.raises(ValueError, match="nonconstant"):
+        evaluate_trajectory(zero_length, collinear[:3])
+
+
+def test_trajectory_positions_reject_nonfinite_coordinates():
+    with pytest.raises(ValidationError, match="vector components must be finite"):
+        _position(float("nan"), 0, 0)
 
 
 def test_depth_evaluation_reports_metrics_and_counts_rejected_pixels():
@@ -243,3 +251,17 @@ def test_depth_evaluation_rejects_mismatched_or_entirely_invalid_samples():
         )
     with pytest.raises(ValueError, match="no valid"):
         evaluate_depth([], [])
+
+
+def test_depth_evaluation_handles_single_exact_sample_and_rejects_overflow():
+    exact = evaluate_depth([2.0], [2.0])
+
+    assert exact.valid_pixel_count == 1
+    assert exact.ignored_pixel_count == 0
+    assert exact.absolute_error_mean == 0.0
+    assert exact.rmse == 0.0
+    assert exact.log_rmse == 0.0
+    assert (exact.delta_1, exact.delta_2, exact.delta_3) == (1.0, 1.0, 1.0)
+
+    with pytest.raises(ValidationError, match="depth evaluation metrics must be finite"):
+        evaluate_depth([1e308], [1e-308])

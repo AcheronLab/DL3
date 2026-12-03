@@ -20,6 +20,14 @@ Existing user changes are preserved; no commit is created.
 - **Functional frontend:** dataset navigation/selection, create/import,
   overview, paged observations, metadata/image inspection, quality/profile
   results, processing progress/status, and persisted decode-run inspection.
+- **Phase 2.8 browser acceptance:** the dataset-to-image-processing workflow
+  is exercised by six Playwright Chromium tests against the real API, including
+  reload/persistence, error recovery, pagination, stale-response protection,
+  keyboard focus, and the documented responsive viewports.
+- **Phase 2.9 release-readiness verification:** the Python, CMake/CTest,
+  frontend, security-audit, and browser layers were reproduced from their lock
+  files or documented build workflows. This verifies the current offline
+  foundation only; it does not certify reconstruction or drone functionality.
 - **Phase 2 geometry/evaluation subset:** explicit SE(3) point application,
   validated positive-scale Sim(3), dependency-free alignment, ATE reporting,
   and depth metrics. See `docs/GEOMETRY_EVALUATION.md`.
@@ -29,7 +37,7 @@ Existing user changes are preserved; no commit is created.
 | Phase | State | Evidence / reason |
 | --- | --- | --- |
 | Phase 2 external validation and adapters | Blocked | Zurich-MAV was not present locally; no external dataset was downloaded. Ecosystem-specific OpenCV/COLMAP/ROS axis adapters require concrete input conventions and fixtures. Current trajectory matching deliberately requires caller-supplied same-order correspondence and does not infer clock mappings. |
-| Phase 3 offline reconstruction baselines | Blocked pending decisions/approval | Phase 0 requires choosing a classical COLMAP baseline, a learned model, dataset, and accepting model/checkpoint/data licenses. No model or benchmark dataset is selected or available; COLMAP/model dependencies and downloads are not approved. |
+| Phase 3 offline reconstruction baselines | Phase 3.0 strategy selected; Phase 3.1 boundary complete; Phase 3.3 implementation blocked on approval | CPU-only calibrated two-view ORB/SfM is the proposed baseline. Preflight and schema-v3 history exist, but no OpenCV/NumPy dependency, algorithm, binary artifact store, or successful reconstruction claim is implemented. |
 | Phase 4 streaming foundation | Blocked pending dependency/hardware decisions | No video observation contract, FFmpeg/PyAV installation, or representative codec fixtures. Phase 0 requires exact Tello firmware/SDK/H.264 behavior and approved calibration before hardware integration. |
 | Phase 5 digital twin | Blocked | Depends on live camera, telemetry, pose and map sources; no connected or approved drone hardware is available. |
 | Phase 6 IMU fusion | Blocked on calibrated real data | The current metadata and synchronization APIs exist, but no calibrated real flight dataset or sensor noise/bias model is available. Implementing fusion without it would fabricate correctness. |
@@ -50,3 +58,128 @@ toolchain was upgraded to Vite 8.4.1 and `@vitejs/plugin-react` 5.2.0 after
 explicit approval to address npm audit findings; the checked audit reports no
 known advisories. No OpenCV, PyAV, FFmpeg, NumPy, PyTorch, or model checkpoints
 were added.
+
+## Phase 3.4 validation and artifact access
+
+The first successful real API workflow now returns manifest and PLY artifacts,
+unknown-relative geometry, quality diagnostics, and persisted history. Artifact
+routes verify run success, artifact metadata, size, and SHA-256. PENDING runs
+are persisted before execution and terminal statuses replace them after success,
+failure, or quality rejection. The browser suite exercises an actual synthetic
+640x480 SfM run without mocking the algorithm.
+
+## Phase 3.3 implementation
+
+The approved `numpy==2.2.6` and `opencv-python-headless==4.12.0.88` packages
+are available through Poetry extra `sfm`. Normal application imports remain
+lazy and do not load NumPy/OpenCV. The CPU pipeline uses verified decoded pixels,
+ORB, Hamming matching, RANSAC essential-matrix estimation, cheirality/positive
+depth triangulation, reprojection quality gates, and content-addressed JSON/PLY
+artifacts. Success claims require persisted verified artifacts.
+
+## Phase 3.0 decision
+
+The proposed first reconstruction milestone is calibrated two-view sparse SfM
+on CPU. It produces relative-scale camera poses and triangulated sparse points,
+not dense reconstruction, metric mapping, or neural rendering. The proposal
+and approval gates for dependencies, data, artifact contracts, failure states,
+and acceptance tests are documented in `docs/RECONSTRUCTION_STRATEGY.md`.
+No proposed package was installed and no dataset/model was downloaded during
+this planning phase.
+
+## Phase 3.1 implementation boundary
+
+Phase 3.1 implements reconstruction input preflight and run-status persistence
+without a reconstruction algorithm or binary artifact store. Preflight verifies
+the two image references, source payload integrity, supported metadata formats,
+clock/timestamp compatibility, image dimensions, and calibration when available.
+An optional decoder adapter may decode selected payloads; Pillow remains the
+existing approved media decoder and is not an SfM implementation.
+
+Unconfigured reconstruction runs persist an explicit `not_implemented` status
+and `algorithm_not_configured` issue. They contain no geometry, points, camera
+poses, or artifacts. The application state database migrates additively to
+schema v3 with a `reconstruction_runs` table while preserving existing media
+and quality records. No reconstruction-specific binary store or artifact
+subsystem was added.
+
+### Phase 3.2 assessment and Phase 3.3 execution plan
+
+Phase 3.2 concludes that the first implementation should use CPU-only OpenCV
+ORB with NumPy arrays and the existing Pillow decoder. No dependency or package
+lock file may change until explicit implementation approval. The recommended
+implementation order is:
+
+1. **Contract tightening.** Add reconstruction configuration and diagnostics
+   contracts if needed, with bounded feature and residual limits. Extend
+   `ReconstructionFailureReason` rather than encoding algorithm details in free
+   text. Keep the successful-result validation independent of any artifact store.
+2. **Pixel adapter.** Add a reconstruction module that reads only the selected
+   pair through `DatasetReader.read_payload`, invokes `ImageDecoder.decode`,
+   verifies dimensions and decoder identity, and converts supported RGB8/MONO8
+   bytes to the OpenCV/NumPy view without resizing or implicit orientation.
+3. **Synthetic scene generator.** Generate seeded 640x480 textured, non-coplanar
+   landmarks and exact pinhole views at runtime. It is test-only and must not
+   introduce dataset or model downloads.
+4. **Feature stage.** Implement bounded ORB detection and description with
+   documented seed-independent parameters, maximum feature count, and descriptor
+   limits. Preserve source pixel coordinates and observation IDs.
+5. **Matching stage.** Use Hamming BF matching with ratio and mutual-consistency
+   checks. Bound candidate matches and reject empty or degenerate match sets.
+6. **Essential-matrix stage.** Undistort or normalize matched coordinates using
+   camera intrinsics, estimate E with RANSAC, and retain the mask and inlier
+   statistics. Start with a 1-pixel RANSAC threshold and report measured tuning.
+7. **Pose stage.** Recover $R,t$ for all hypotheses and select a chirally valid
+   solution with positive depth and bounded reprojection. Normalize baseline
+   length to 1 and emit only `unknown_relative` translation scale.
+8. **Triangulation stage.** Triangulate in the first-camera local frame. Filter
+   non-finite coordinates, negative depth, duplicate correspondences, excessive
+   reprojection residual, and points beyond a bounded physical range relative to
+   unit baseline.
+9. **Quality gate.** Require the documented initial counts, inlier ratio,
+   median parallax, and median reprojection error. Return
+   `insufficient_data` for low-content or degenerate geometry and `failed` for
+   corrupt/numerical failures. Never return success unless geometry and all
+   required artifact metadata exist.
+10. **Artifact and history adapter.** Persist a JSON manifest and sparse PLY as
+    application-owned content-addressed derived data only after the algorithm
+    succeeds. Extend the state store additively; do not add a second persistence
+    subsystem or place descriptors/artifacts in source datasets.
+11. **API/UI integration.** Add pair/calibration selection and reconstruction
+    run controls to the existing API/UI. Display status, algorithm/version,
+    source hashes, quality counts, relative-scale label, issues, and artifact
+    metadata. Do not add Three.js or browser reconstruction computation unless
+    separately approved.
+12. **Benchmark and regression closeout.** Record seeded correctness, CPU time,
+    peak RSS, and failure matrices. Only declare reconstruction working after
+    real synthetic pixels exercise the complete pipeline.
+
+Starting numerical acceptance gates are:
+
+- at least 100 features per image;
+- at least 30 geometrically consistent inliers;
+- at least 30 final triangulated points;
+- minimum inlier ratio 0.30;
+- median parallax at least 1 degree;
+- median reprojection error at most 2 pixels;
+- unit baseline normalized to length 1;
+- finite, right-handed, and non-singular quality values;
+- no successful run for identical views, pure rotation, planar scenes,
+  mismatched calibration, fisheye, corrupt payloads, or missing/incompatible
+  timelines.
+
+These thresholds are starting hypotheses. Synthetic results must justify or
+change them before they become release gates.
+
+### Phase 3.3 test strategy
+
+Add tests for synthetic two-view motion, one-image and duplicate-image rejection,
+missing/corrupt payloads, mismatched calibration/dimensions/cameras, Brown-
+Conrady coefficients, fisheye rejection, pure rotation, low-texture and low-
+match cases, low-inlier and low-parallax cases, non-finite numerical results,
+pose/point order, relative scale, source hashes, manifest/Ply hashes, state
+migration preserving media/quality history, API reload, and frontend status.
+
+Benchmark one 640x480 synthetic pair and report median/worst wall time and peak
+RSS over repeated seeded runs on the observed 2-vCPU container. No GPU claim or
+metric-scale claim is valid from this benchmark.

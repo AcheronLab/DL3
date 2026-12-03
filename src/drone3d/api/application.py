@@ -16,7 +16,7 @@ from zipfile import BadZipFile, ZipFile
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationError, field_validator
 
 from drone3d.contracts.base import ContractModel
 from drone3d.datasets.catalog import DatasetConflictError, DatasetNotFoundError, DatasetStore
@@ -26,6 +26,7 @@ from drone3d.datasets.media import (
     MediaPipelineError,
 )
 from drone3d.datasets.pillow_decoder import PillowImageDecoder
+from drone3d.datasets.reconstruction import ReconstructionService
 from drone3d.datasets.quality import (
     QualityProfile,
     QualityConfig,
@@ -43,6 +44,7 @@ from drone3d.datasets.ingestion import (
     ObservationConflictError,
 )
 from drone3d.datasets.models import DATASET_ID_PATTERN, ObservationKind
+from drone3d.contracts.reconstruction import ReconstructionInputSelection
 from drone3d import __version__
 
 APPLICATION_NAME = "DRONE LAB 3.0"
@@ -51,6 +53,23 @@ MAX_IMPORT_ENTRIES = 10_000
 MAX_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
 MAX_SINGLE_FILE_BYTES = 512 * 1024 * 1024
 MAX_OBSERVATIONS_PER_PAGE = 500
+
+
+class ReconstructionInputRequest(ContractModel):
+    dataset_id: str = Field(min_length=1)
+    image_observation_ids: list[str]
+    calibration_observation_id: str | None = None
+
+    @field_validator("image_observation_ids")
+    @classmethod
+    def validate_image_observation_ids(cls, value: list[str]) -> list[str]:
+        if len(value) != 2:
+            raise ValueError("reconstruction requires exactly two image observations")
+        if len(set(value)) != 2:
+            raise ValueError("reconstruction image observations must be distinct")
+        if any(not item.strip() for item in value):
+            raise ValueError("reconstruction identifiers cannot be blank")
+        return value
 
 
 class CreateDatasetRequest(ContractModel):
@@ -386,6 +405,133 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
         get_reader(dataset_id)
         _, run_store = stores()
         return run_store.list_quality_for_dataset(dataset_id)
+
+    @app.post("/api/datasets/{dataset_id}/reconstruction/preflight")
+    def reconstruction_preflight(
+        dataset_id: str,
+        selection_request: ReconstructionInputRequest,
+    ) -> dict[str, object]:
+        reader = get_reader(dataset_id)
+        try:
+            selection = ReconstructionInputSelection(
+                dataset_id=selection_request.dataset_id,
+                image_observation_ids=tuple(selection_request.image_observation_ids),
+                calibration_observation_id=selection_request.calibration_observation_id,
+            )
+        except ValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if selection.dataset_id != dataset_id:
+            raise HTTPException(422, "selection dataset_id must match the route dataset_id")
+        preflight = ReconstructionService(
+            reader,
+            decoder=PillowImageDecoder(),
+        ).preflight.run(selection)
+        return preflight.model_dump(mode="json")
+
+    @app.post("/api/datasets/{dataset_id}/reconstruction/run")
+    def reconstruction_run(
+        dataset_id: str,
+        selection_request: ReconstructionInputRequest,
+    ) -> dict[str, object]:
+        reader = get_reader(dataset_id)
+        try:
+            selection = ReconstructionInputSelection(
+                dataset_id=selection_request.dataset_id,
+                image_observation_ids=tuple(selection_request.image_observation_ids),
+                calibration_observation_id=selection_request.calibration_observation_id,
+            )
+        except ValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if selection.dataset_id != dataset_id:
+            raise HTTPException(422, "selection dataset_id must match the route dataset_id")
+        _, run_store = stores()
+        from drone3d.contracts.reconstruction import ReconstructionRunResult, ReconstructionStatus, ReconstructionIssue, ReconstructionFailureReason
+        pending = ReconstructionRunResult(
+            dataset_id=dataset_id,
+            selection=selection,
+            status=ReconstructionStatus.PENDING,
+            algorithm_id="two_view_orb_sfm",
+        )
+        run_id = run_store.record_reconstruction(pending)
+        try:
+            _preflight, result = ReconstructionService(
+                reader,
+                decoder=PillowImageDecoder(),
+                artifact_root=app.state.storage_root / "reconstruction-artifacts",
+            ).run(selection)
+        except Exception as exc:
+            result = ReconstructionRunResult(
+                dataset_id=dataset_id,
+                selection=selection,
+                status=ReconstructionStatus.FAILED,
+                algorithm_id="two_view_orb_sfm",
+                issues=(ReconstructionIssue(reason=ReconstructionFailureReason.POSE_RECOVERY_FAILED, message=str(exc)),),
+            )
+        run_store.update_reconstruction(run_id, result)
+        return {"run_id": run_id, "result": result.model_dump(mode="json")}
+
+    @app.get("/api/datasets/{dataset_id}/reconstruction/runs/{run_id}/artifacts/{artifact_sha256}")
+    def download_reconstruction_artifact(
+        dataset_id: str,
+        run_id: str,
+        artifact_sha256: str,
+    ) -> Response:
+        get_reader(dataset_id)
+        if len(artifact_sha256) != 64 or any(c not in "0123456789abcdef" for c in artifact_sha256):
+            raise HTTPException(422, "invalid artifact SHA-256")
+        _, run_store = stores()
+        run = next(
+            (
+                item
+                for item in run_store.list_reconstruction_for_dataset(dataset_id)
+                if item["run_id"] == run_id
+            ),
+            None,
+        )
+        if run is None:
+            raise HTTPException(404, "reconstruction run not found")
+        result = run["result"]
+        if result.get("status") != "succeeded":
+            raise HTTPException(409, "failed or rejected reconstruction runs have no artifacts")
+        artifact = next(
+            (
+                item
+                for item in result.get("artifacts", [])
+                if item.get("sha256") == artifact_sha256
+            ),
+            None,
+        )
+        if artifact is None:
+            raise HTTPException(404, "reconstruction artifact not found")
+
+        root = (app.state.storage_root / "reconstruction-artifacts" / dataset_id / artifact_sha256[:2]).resolve()
+        artifact_store_root = (app.state.storage_root / "reconstruction-artifacts").resolve()
+        if not root.is_relative_to(artifact_store_root):
+            raise HTTPException(422, "artifact path escapes the application artifact store")
+        path = root / artifact_sha256
+        if path.is_symlink() or not path.is_file():
+            raise HTTPException(404, "reconstruction artifact payload is missing")
+        payload = path.read_bytes()
+        digest = __import__("hashlib").sha256(payload).hexdigest()
+        if digest != artifact_sha256 or len(payload) != artifact.get("size_bytes"):
+            raise HTTPException(409, "reconstruction artifact failed integrity verification")
+        return Response(
+            content=payload,
+            media_type=artifact["media_type"],
+            headers={"Content-Disposition": f'attachment; filename="{artifact["filename"]}"'},
+        )
+
+    @app.get("/api/datasets/{dataset_id}/reconstruction/runs")
+    def list_reconstruction_runs(dataset_id: str) -> list[dict[str, object]]:
+        get_reader(dataset_id)
+        _, run_store = stores()
+        return run_store.list_reconstruction_for_dataset(dataset_id)
+
+    @app.get("/api/datasets/{dataset_id}/reconstruction/history")
+    def list_reconstruction_history(dataset_id: str) -> list[dict[str, object]]:
+        get_reader(dataset_id)
+        _, run_store = stores()
+        return run_store.list_reconstruction_for_dataset(dataset_id)
 
     @app.get("/api/datasets/{dataset_id}/observations/{observation_id}/media")
     def get_image_media(

@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react'
+import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 
 type Dataset = {
   dataset_id: string
@@ -56,6 +56,32 @@ type StoredQualityReport = {
   profile: QualityProfile
   created_at: string
   report: QualityReport
+}
+
+type ReconstructionRun = {
+  run_id: string
+  created_at: string
+  status: string
+  algorithm_id: string
+  result: {
+    status: string
+    algorithm_id: string
+    algorithm_version: string | null
+    sources: Array<{ observation_id: string; payload_sha256: string }>
+    points: Array<Record<string, unknown>>
+    camera_poses: Array<Record<string, unknown>>
+    quality: {
+      first_feature_count: number
+      second_feature_count: number
+      candidate_correspondence_count: number
+      geometric_inlier_count: number
+      triangulated_point_count: number
+      median_reprojection_error_px: number | null
+      median_parallax_degrees: number | null
+    } | null
+    artifacts: Array<{ artifact_id: string; kind: string; sha256: string }>
+    issues: Array<{ reason: string; message: string; observation_id: string | null }>
+  }
 }
 
 type ProcessingRun = {
@@ -127,6 +153,8 @@ function humanize(value: string): string {
 export default function App() {
   const [datasets, setDatasets] = useState<Dataset[]>([])
   const [selectedDatasetId, setSelectedDatasetId] = useState('')
+  const selectedDatasetIdRef = useRef(selectedDatasetId)
+  selectedDatasetIdRef.current = selectedDatasetId
   const [detail, setDetail] = useState<DatasetDetail | null>(null)
   const [observations, setObservations] = useState<Observation[]>([])
   const [observationsOffset, setObservationsOffset] = useState(0)
@@ -135,6 +163,7 @@ export default function App() {
   const [qualityHistory, setQualityHistory] = useState<StoredQualityReport[]>([])
   const [profile, setProfile] = useState<QualityProfile>('general_inspection')
   const [runs, setRuns] = useState<ProcessingRun[]>([])
+  const [reconstructionRuns, setReconstructionRuns] = useState<ReconstructionRun[]>([])
   const [selectedObservationKey, setSelectedObservationKey] = useState('')
   const [imageUrl, setImageUrl] = useState('')
   const [imageError, setImageError] = useState('')
@@ -156,13 +185,29 @@ export default function App() {
     [observations, selectedObservationKey],
   )
 
+  function selectDataset(datasetId: string) {
+    selectedDatasetIdRef.current = datasetId
+    setSelectedDatasetId(datasetId)
+    setDetail(null)
+    setObservations([])
+    setObservationsOffset(0)
+    setHasMoreObservations(false)
+    setQuality(null)
+    setQualityHistory([])
+    setRuns([])
+    setReconstructionRuns([])
+    setSelectedObservationKey('')
+    setImageUrl('')
+    setImageError('')
+  }
+
   async function refreshDatasets(preferredId?: string) {
     const items = await requestJson<Dataset[]>('/api/datasets')
     setDatasets(items)
     if (preferredId && items.some((item) => item.dataset_id === preferredId)) {
-      setSelectedDatasetId(preferredId)
+      selectDataset(preferredId)
     } else if (!items.some((item) => item.dataset_id === selectedDatasetId)) {
-      setSelectedDatasetId(items[0]?.dataset_id ?? '')
+      selectDataset(items[0]?.dataset_id ?? '')
     }
   }
 
@@ -173,7 +218,7 @@ export default function App() {
       .then((items) => {
         if (cancelled) return
         setDatasets(items)
-        setSelectedDatasetId(items[0]?.dataset_id ?? '')
+        selectDataset(items[0]?.dataset_id ?? '')
       })
       .catch((cause: unknown) => {
         if (!cancelled) setError(cause instanceof Error ? cause.message : 'Could not load datasets.')
@@ -195,6 +240,7 @@ export default function App() {
       setQuality(null)
       setQualityHistory([])
       setRuns([])
+      setReconstructionRuns([])
       setSelectedObservationKey('')
       setImageUrl('')
       return
@@ -213,14 +259,18 @@ export default function App() {
       requestJson<StoredQualityReport[]>(
         `/api/datasets/${encodeURIComponent(selectedDatasetId)}/quality/history`,
       ),
+      requestJson<ReconstructionRun[]>(
+        `/api/datasets/${encodeURIComponent(selectedDatasetId)}/reconstruction/runs`,
+      ),
     ])
-      .then(([nextDetail, observationPage, nextRuns, nextQualityHistory]) => {
+      .then(([nextDetail, observationPage, nextRuns, nextQualityHistory, nextReconstructionRuns]) => {
         if (cancelled) return
         setDetail(nextDetail)
         setObservations(observationPage.items)
         setObservationsOffset(observationPage.items.length)
         setHasMoreObservations(observationPage.has_more)
         setRuns(nextRuns)
+        setReconstructionRuns(nextReconstructionRuns)
         setQualityHistory(nextQualityHistory)
         setQuality(nextQualityHistory[nextQualityHistory.length - 1]?.report ?? null)
         if (nextQualityHistory.length) {
@@ -230,7 +280,6 @@ export default function App() {
         setSelectedObservationKey(
           firstImage ? `${firstImage.kind}:${firstImage.observation_id}` : '',
         )
-        setQuality(null)
       })
       .catch((cause: unknown) => {
         if (!cancelled) setError(cause instanceof Error ? cause.message : 'Could not load dataset.')
@@ -245,20 +294,24 @@ export default function App() {
 
   async function refreshSelectedDataset() {
     if (!selectedDatasetId) return
-    const encodedId = encodeURIComponent(selectedDatasetId)
-    const [nextDetail, observationPage, nextRuns, nextQualityHistory] = await Promise.all([
+    const datasetId = selectedDatasetId
+    const encodedId = encodeURIComponent(datasetId)
+    const [nextDetail, observationPage, nextRuns, nextQualityHistory, nextReconstructionRuns] = await Promise.all([
       requestJson<DatasetDetail>(`/api/datasets/${encodedId}`),
       requestJson<{ items: Observation[]; has_more: boolean }>(
         `/api/datasets/${encodedId}/observations?limit=500`,
       ),
       requestJson<ProcessingRun[]>(`/api/datasets/${encodedId}/runs`),
       requestJson<StoredQualityReport[]>(`/api/datasets/${encodedId}/quality/history`),
+      requestJson<ReconstructionRun[]>(`/api/datasets/${encodedId}/reconstruction/runs`),
     ])
+    if (selectedDatasetIdRef.current !== datasetId) return
     setDetail(nextDetail)
     setObservations(observationPage.items)
     setObservationsOffset(observationPage.items.length)
     setHasMoreObservations(observationPage.has_more)
     setRuns(nextRuns)
+    setReconstructionRuns(nextReconstructionRuns)
     setQualityHistory(nextQualityHistory)
     setQuality(nextQualityHistory[nextQualityHistory.length - 1]?.report ?? null)
     if (nextQualityHistory.length) {
@@ -266,17 +319,18 @@ export default function App() {
     }
     const firstImage = observationPage.items.find((item) => item.kind === 'image_frame')
     setSelectedObservationKey(firstImage ? `${firstImage.kind}:${firstImage.observation_id}` : '')
-    setQuality(null)
   }
 
   async function loadMoreObservations() {
     if (!selectedDatasetId || !hasMoreObservations || busyAction) return
+    const datasetId = selectedDatasetId
     setError('')
     setBusyAction('observations')
     try {
       const page = await requestJson<{ items: Observation[]; has_more: boolean }>(
-        `/api/datasets/${encodeURIComponent(selectedDatasetId)}/observations?limit=500&offset=${observationsOffset}`,
+        `/api/datasets/${encodeURIComponent(datasetId)}/observations?limit=500&offset=${observationsOffset}`,
       )
+      if (selectedDatasetIdRef.current !== datasetId) return
       setObservations((current) => [...current, ...page.items])
       setObservationsOffset((offset) => offset + page.items.length)
       setHasMoreObservations(page.has_more)
@@ -323,7 +377,6 @@ export default function App() {
         if (!cancelled) setImageUrl('')
         if (!cancelled && cause instanceof Error) {
           setImageError(cause.message)
-          setError(cause.message)
         }
       })
     return () => {
@@ -368,7 +421,10 @@ export default function App() {
     setNotice('')
     setBusyAction('import')
     try {
-      const response = await fetch(
+      const result = await requestJson<{
+        added_observations: number
+        payload_count: number
+      }>(
         `/api/datasets/${encodeURIComponent(selectedDatasetId)}/import`,
         {
           method: 'POST',
@@ -376,14 +432,6 @@ export default function App() {
           body: archive,
         },
       )
-      if (!response.ok) {
-        const body = (await response.json()) as { detail?: unknown }
-        throw new Error(typeof body.detail === 'string' ? body.detail : `Import failed (${response.status}).`)
-      }
-      const result = (await response.json()) as {
-        added_observations: number
-        payload_count: number
-      }
       await refreshDatasets(selectedDatasetId)
       await refreshSelectedDataset()
       setArchive(null)
@@ -426,6 +474,7 @@ export default function App() {
   async function processSelectedImage() {
     if (!selectedDatasetId || !selectedObservation) return
     setError('')
+    setNotice('')
     setBusyAction('process')
     try {
       const query = new URLSearchParams({ kind: selectedObservation.kind })
@@ -437,14 +486,59 @@ export default function App() {
         `/api/datasets/${encodeURIComponent(selectedDatasetId)}/runs`,
       )
       setRuns(nextRuns)
-      setNotice(
-        response.result.status === 'succeeded'
-          ? 'Image decoded successfully. Result metadata has been saved.'
-          : response.result.errors[0]?.message ?? 'Image processing did not complete.',
-      )
+      if (response.result.status === 'succeeded') {
+        setNotice('Image decoded successfully. Result metadata has been saved.')
+      } else {
+        setError(response.result.errors[0]?.message ?? 'Image processing did not complete.')
+      }
       setSection('processing')
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Image processing failed.')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  async function runReconstruction() {
+    if (!selectedDatasetId) return
+    const imageIds = observations
+      .filter((item) => item.kind === 'image_frame')
+      .slice(0, 2)
+      .map((item) => item.observation_id)
+    if (imageIds.length !== 2) {
+      setError('Reconstruction preflight requires exactly two image observations.')
+      return
+    }
+    const calibrationId = observations.find((item) => item.kind === 'camera_calibration')?.observation_id
+    setError('')
+    setNotice('')
+    setBusyAction('reconstruction')
+    try {
+      const response = await requestJson<{ run_id: string; result: ReconstructionRun['result'] }>(
+        `/api/datasets/${encodeURIComponent(selectedDatasetId)}/reconstruction/run`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dataset_id: selectedDatasetId,
+            image_observation_ids: imageIds,
+            calibration_observation_id: calibrationId,
+          }),
+        },
+      )
+      setReconstructionRuns(
+        await requestJson<ReconstructionRun[]>(
+          `/api/datasets/${encodeURIComponent(selectedDatasetId)}/reconstruction/runs`,
+        ),
+      )
+      if (response.result.status === 'not_implemented') {
+        setError('Reconstruction is not implemented: no reconstruction algorithm is configured.')
+      } else if (response.result.status === 'insufficient_data' || response.result.status === 'failed') {
+        setError(response.result.issues[0]?.message ?? 'Reconstruction preflight failed.')
+      }
+      setSection('processing')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Reconstruction run failed.')
     } finally {
       setBusyAction('')
     }
@@ -462,11 +556,11 @@ export default function App() {
           id="dataset-select"
           value={selectedDatasetId}
           onChange={(event) => {
-            setSelectedDatasetId(event.target.value)
+            selectDataset(event.target.value)
             setError('')
             setNotice('')
           }}
-          disabled={datasets.length === 0}
+          disabled={datasets.length === 0 || Boolean(busyAction)}
         >
           {datasets.length === 0 && <option value="">No datasets yet</option>}
           {datasets.map((dataset) => (
@@ -542,6 +636,7 @@ export default function App() {
                     onChange={(event) => setDatasetName(event.target.value)}
                     maxLength={200}
                     required
+                    disabled={Boolean(busyAction)}
                     placeholder="e.g. indoor-flight-01"
                   />
                   <label htmlFor="dataset-description">Description <span className="optional">Optional</span></label>
@@ -551,9 +646,10 @@ export default function App() {
                     onChange={(event) => setDatasetDescription(event.target.value)}
                     maxLength={4000}
                     rows={3}
+                    disabled={Boolean(busyAction)}
                     placeholder="Recording source, location, or notes"
                   />
-                  <button className="button button-primary" type="submit" disabled={busyAction === 'create'}>
+                  <button className="button button-primary" type="submit" disabled={Boolean(busyAction)}>
                     {busyAction === 'create' ? 'Creating…' : 'Create dataset'}
                   </button>
                 </form>
@@ -571,10 +667,11 @@ export default function App() {
                     id="package-file"
                     type="file"
                     accept=".zip,application/zip"
+                    disabled={Boolean(busyAction)}
                     onChange={(event) => setArchive(event.target.files?.[0] ?? null)}
                   />
                   <p className="hint">Maximum upload: 512 MiB. ZIP paths and expanded size are validated before import.</p>
-                  <button className="button button-secondary" type="submit" disabled={!selectedDatasetId || busyAction === 'import'}>
+                  <button className="button button-secondary" type="submit" disabled={!selectedDatasetId || Boolean(busyAction)}>
                     {busyAction === 'import' ? 'Importing package…' : 'Import into selected dataset'}
                   </button>
                 </form>
@@ -616,6 +713,7 @@ export default function App() {
                         <button
                           key={key}
                           type="button"
+                          disabled={Boolean(busyAction)}
                           aria-pressed={selectedObservationKey === key}
                           className={selectedObservationKey === key ? 'observation-row selected' : 'observation-row'}
                           onClick={() => setSelectedObservationKey(key)}
@@ -629,7 +727,7 @@ export default function App() {
                   </div>
                 )}
                 {hasMoreObservations && (
-                  <button className="button button-secondary load-more" type="button" onClick={loadMoreObservations} disabled={busyAction === 'observations'}>
+                  <button className="button button-secondary load-more" type="button" onClick={loadMoreObservations} disabled={Boolean(busyAction)}>
                     {busyAction === 'observations' ? 'Loading…' : 'Load more observations'}
                   </button>
                 )}
@@ -644,7 +742,7 @@ export default function App() {
                     </div>
                     {selectedObservation.kind === 'image_frame' && (
                       <div className="image-preview">
-                        {imageUrl ? <img src={imageUrl} alt={`Image observation ${selectedObservation.observation_id}`} /> : <p>{imageError || 'Verifying source image…'}</p>}
+                        {imageUrl ? <img src={imageUrl} alt={`Image observation ${selectedObservation.observation_id}`} /> : <p role={imageError ? 'alert' : 'status'}>{imageError || 'Verifying source image…'}</p>}
                       </div>
                     )}
                     <div className="metadata-block">
@@ -655,7 +753,7 @@ export default function App() {
                       <div className="hash-line"><span>Payload SHA-256</span><code>{selectedObservation.payload.sha256}</code></div>
                     )}
                     {selectedObservation.kind === 'image_frame' && (
-                      <button className="button button-primary process-button" type="button" onClick={processSelectedImage} disabled={busyAction === 'process'}>
+                      <button className="button button-primary process-button" type="button" onClick={processSelectedImage} disabled={Boolean(busyAction)}>
                         {busyAction === 'process' ? 'Verifying & decoding…' : 'Decode image and save result'}
                       </button>
                     )}
@@ -675,13 +773,13 @@ export default function App() {
               </div>
               <div className="quality-controls">
                 <label htmlFor="quality-profile">Readiness profile</label>
-                <select id="quality-profile" value={profile} onChange={(event) => setProfile(event.target.value as QualityProfile)}>
+                <select id="quality-profile" value={profile} onChange={(event) => setProfile(event.target.value as QualityProfile)} disabled={Boolean(busyAction)}>
                   <option value="general_inspection">General dataset inspection</option>
                   <option value="image_sequence">Image-sequence processing</option>
                   <option value="image_imu_synchronization">Image + IMU synchronization</option>
                   <option value="pose_trajectory_analysis">Pose / trajectory analysis</option>
                 </select>
-                <button className="button button-primary" type="button" onClick={assessQuality} disabled={busyAction === 'quality'}>
+                <button className="button button-primary" type="button" onClick={assessQuality} disabled={Boolean(busyAction)}>
                   {busyAction === 'quality' ? 'Assessing…' : 'Run quality assessment'}
                 </button>
               </div>
@@ -736,6 +834,44 @@ export default function App() {
                 <span className="count-badge">{runs.length} saved</span>
               </div>
               <p className="panel-copy">Runs verify source hashes, decode supported still images with Pillow, and persist result metadata separately from original dataset payloads.</p>
+              <div className="quality-controls">
+                <button className="button button-primary" type="button" onClick={runReconstruction} disabled={Boolean(busyAction)}>
+                  {busyAction === 'reconstruction' ? 'Checking reconstruction…' : 'Run reconstruction preflight'}
+                </button>
+              </div>
+              {reconstructionRuns.length > 0 && (
+                <div className="history-list">
+                  <h3>Reconstruction history <span>{reconstructionRuns.length}</span></h3>
+                  {reconstructionRuns.slice().reverse().map((run) => (
+                    <div className="history-row" key={run.run_id}>
+                      <div>
+                        <strong>{humanize(run.result.status)}</strong>
+                        <span>{run.algorithm_id} · {new Date(run.created_at).toLocaleString()}</span>
+                      </div>
+                      <span>{run.result.points.length} points · {run.result.artifacts.length} artifacts</span>
+                      {run.result.status === 'succeeded' && run.result.artifacts.map((artifact) => (
+                        <a
+                          className="button button-secondary"
+                          key={artifact.sha256}
+                          href={`/api/datasets/${encodeURIComponent(selectedDatasetId)}/reconstruction/runs/${encodeURIComponent(run.run_id)}/artifacts/${encodeURIComponent(artifact.sha256)}`}
+                          download={artifact.kind === 'sparse_point_cloud' ? 'point-cloud.ply' : 'manifest.json'}
+                        >
+                          Download {artifact.kind === 'sparse_point_cloud' ? 'PLY' : 'manifest'}
+                        </a>
+                      ))}
+                      {run.result.quality && (
+                        <div className="hash-line">
+                          <span>{run.result.quality.first_feature_count} / {run.result.quality.second_feature_count} features · {run.result.quality.candidate_correspondence_count} candidates · {run.result.quality.geometric_inlier_count} inliers · {run.result.quality.triangulated_point_count} points</span>
+                          <span>Parallax: {run.result.quality.median_parallax_degrees?.toFixed(2) ?? 'unknown'} deg · Reprojection: {run.result.quality.median_reprojection_error_px?.toFixed(2) ?? 'unknown'} px · unknown relative scale</span>
+                        </div>
+                      )}
+                      {run.result.issues.map((issue) => (
+                        <p className="inline-error" key={`${issue.reason}:${issue.message}`}>{issue.reason}: {issue.message}</p>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              )}
               {runs.length === 0 ? (
                 <EmptyState title="No processing runs yet" text="Select a verified image observation and run the decoder to save a result." />
               ) : (

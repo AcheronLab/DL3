@@ -277,7 +277,9 @@ h1, h2, h3, p { margin-top: 0; }
   .app-shell { display: block; }
   .sidebar { position: relative; inset: auto; width: 100%; padding: 12px 15px 9px; border-right: 0; border-bottom: 1px solid #263447; }
   .brand { margin: 0 2px 13px; }
-  .field-label, #dataset-select, .sidebar-foot { display: none; }
+  .field-label { display: block; margin: 0 2px 6px; }
+  #dataset-select { display: block; width: 100%; min-height: 38px; margin-bottom: 11px; }
+  .sidebar-foot { display: none; }
   .primary-nav { display: flex; gap: 5px; overflow-x: auto; margin: 0; padding-bottom: 1px; }
   .nav-item { min-height: 36px; flex: 0 0 auto; gap: 7px; padding: 0 9px; font-size: 10px; }
   .nav-icon { width: 13px; height: 13px; transform: scale(.85); }
