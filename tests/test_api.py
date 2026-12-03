@@ -18,8 +18,18 @@ from drone3d.contracts import (
     Timestamp,
     TimestampAssociation,
     TimestampSemantics,
+    CameraCalibration,
+    CoordinateFrame,
+    DataProvenance,
+    DistortionModel,
+    LensDistortion,
+    RigidTransform,
 )
 from drone3d.datasets.interchange import DatasetInterchangeManifest, ImageImport
+from drone3d.datasets.synthetic_reconstruction import (
+    generate_synthetic_scene,
+    render_synthetic_scene_bytes,
+)
 
 
 client = TestClient(app)
@@ -63,6 +73,56 @@ def _image_package_bytes(*, image_count: int = 1, image_payload: bytes | None = 
         archive.writestr("manifest.json", manifest.model_dump_json())
         for frame in frames:
             archive.writestr(f"media/{frame.frame_id}.png", payload)
+    return archive_buffer.getvalue()
+
+
+def _synthetic_reconstruction_package_bytes() -> bytes:
+    scene = generate_synthetic_scene(seed=314159)
+    frames = tuple(
+        ImageFrameMetadata(
+            frame_id=f"frame-{index}",
+            sequence_number=index - 1,
+            capture_timestamp=TimestampAssociation(
+                source_timestamp=Timestamp(
+                    value_ns=index * 1_000_000_000,
+                    clock_domain=ClockDomain.DEVICE,
+                    clock_id="camera-synthetic-clock",
+                    semantics=TimestampSemantics.CAPTURE,
+                )
+            ),
+            resolution=ImageResolution(width=640, height=480),
+            pixel_format=PixelFormat.RGB8,
+            color_space=ColorSpace.SRGB,
+            channel_layout=ChannelLayout.RGB,
+            camera_id="camera-synthetic",
+        )
+        for index in (1, 2)
+    )
+    calibration = CameraCalibration(
+        calibration_id="calibration-synthetic",
+        camera_id="camera-synthetic",
+        resolution=ImageResolution(width=640, height=480),
+        intrinsic_matrix=scene.camera.intrinsics(),
+        distortion=LensDistortion(model=DistortionModel.NONE, coefficients=()),
+        camera_to_body=RigidTransform(
+            matrix=((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+            source_frame=CoordinateFrame.CAMERA_OPTICAL,
+            destination_frame=CoordinateFrame.DRONE_BODY_FLU,
+        ),
+        provenance=DataProvenance.CALCULATED,
+    )
+    manifest = DatasetInterchangeManifest(
+        images=tuple(
+            ImageImport(metadata=frame, payload_path=f"media/{frame.frame_id}.png")
+            for frame in frames
+        ),
+        calibrations=(calibration,),
+    )
+    archive_buffer = BytesIO()
+    with ZipFile(archive_buffer, "w") as archive:
+        archive.writestr("manifest.json", manifest.model_dump_json())
+        archive.writestr("media/frame-1.png", render_synthetic_scene_bytes(scene, 1))
+        archive.writestr("media/frame-2.png", render_synthetic_scene_bytes(scene, 2))
     return archive_buffer.getvalue()
 
 
@@ -431,12 +491,65 @@ def test_successful_reconstruction_artifacts_download_and_reject_failed_runs(tmp
         json={"dataset_id": "artifact-test", "name": "Artifact test"},
     ).json()["dataset_id"]
 
-    package = _image_package_bytes(image_count=1)
-    assert client.post(
+    imported = client.post(
         f"/api/datasets/{dataset_id}/import",
-        content=package,
+        content=_synthetic_reconstruction_package_bytes(),
         headers={"content-type": "application/zip"},
-    ).status_code == 200
+    )
+    assert imported.status_code == 200
+
+    selection = {
+        "dataset_id": dataset_id,
+        "image_observation_ids": ["frame-1", "frame-2"],
+        "calibration_observation_id": "calibration-synthetic",
+    }
+    preflight = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/preflight",
+        json=selection,
+    )
+    assert preflight.status_code == 200
+    assert preflight.json()["status"] == "ready"
+    response = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/run",
+        json=selection,
+    )
+    assert response.status_code == 200
+    successful_run = response.json()
+    assert successful_run["result"]["status"] == "succeeded"
+    assert len(successful_run["result"]["artifacts"]) == 2
+    run_id = successful_run["run_id"]
+    artifact_store = tmp_path / "application" / "reconstruction-artifacts" / dataset_id
+
+    import hashlib
+    for artifact in successful_run["result"]["artifacts"]:
+        download = client.get(
+            f"/api/datasets/{dataset_id}/reconstruction/runs/{run_id}/artifacts/{artifact['sha256']}"
+        )
+        assert download.status_code == 200
+        assert len(download.content) == artifact["size_bytes"]
+        assert hashlib.sha256(download.content).hexdigest() == artifact["sha256"]
+
+        stored_path = artifact_store / artifact["sha256"][:2] / artifact["sha256"]
+        original_bytes = stored_path.read_bytes()
+        if artifact["kind"] == "sparse_point_cloud":
+            stored_path.unlink()
+            missing = client.get(
+                f"/api/datasets/{dataset_id}/reconstruction/runs/{run_id}/artifacts/{artifact['sha256']}"
+            )
+            assert missing.status_code == 404
+            stored_path.write_bytes(original_bytes)
+        else:
+            stored_path.write_bytes(b"corrupt artifact payload")
+            corrupt = client.get(
+                f"/api/datasets/{dataset_id}/reconstruction/runs/{run_id}/artifacts/{artifact['sha256']}"
+            )
+            assert corrupt.status_code == 409
+            stored_path.write_bytes(original_bytes)
+
+    traversal = client.get(
+        f"/api/datasets/{dataset_id}/reconstruction/runs/{run_id}/artifacts/../{'0' * 64}"
+    )
+    assert traversal.status_code in {404, 422}
 
     failed_selection = {
         "dataset_id": dataset_id,
@@ -449,6 +562,8 @@ def test_successful_reconstruction_artifacts_download_and_reject_failed_runs(tmp
     assert failed_run.status_code == 200
     failed = failed_run.json()
     failed_id = failed["run_id"]
+    assert failed["result"]["status"] == "insufficient_data"
+    assert failed["result"]["artifacts"] == []
     denied = client.get(
         f"/api/datasets/{dataset_id}/reconstruction/runs/{failed_id}/artifacts/{'0' * 64}"
     )

@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
-import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 
 function packagePath(name: string): string {
   const directory = process.env.DRONE3D_E2E_FIXTURES
@@ -236,6 +238,35 @@ test('successful synthetic two-view reconstruction persists and exposes artifact
   await expect(page.getByText(/unknown relative scale/)).toBeVisible()
   await expect(page.getByRole('link', { name: 'Download manifest' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Download PLY' })).toBeVisible()
+  const datasetId = await page.getByLabel('Active dataset').inputValue()
+  const history = await page.request.get(`/api/datasets/${datasetId}/reconstruction/runs`)
+  const savedRuns = await history.json()
+  const savedRun = savedRuns.at(-1)
+  const artifactUrl = (artifact: { sha256: string }) =>
+    `/api/datasets/${datasetId}/reconstruction/runs/${savedRun.run_id}/artifacts/${artifact.sha256}`
+  const root = resolve(process.env.DRONE3D_E2E_ROOT ?? '', 'data', 'reconstruction-artifacts', datasetId)
+  for (const artifact of savedRun.result.artifacts as Array<{ kind: string; sha256: string; size_bytes: number }>) {
+    const downloadPromise = page.waitForEvent('download')
+    await page.getByRole('link', {
+      name: artifact.kind === 'sparse_point_cloud' ? 'Download PLY' : 'Download manifest',
+    }).click()
+    const download = await downloadPromise
+    const downloadedPath = await download.path()
+    expect(createHash('sha256').update(readFileSync(downloadedPath!)).digest('hex')).toBe(artifact.sha256)
+    const response = await page.request.get(artifactUrl(artifact))
+    expect(response.status()).toBe(200)
+    const payload = await response.body()
+    expect(payload.length).toBe(artifact.size_bytes)
+    expect(createHash('sha256').update(payload).digest('hex')).toBe(artifact.sha256)
+    const storedPath = join(root, artifact.sha256.slice(0, 2), artifact.sha256)
+    if (artifact.kind === 'sparse_point_cloud') {
+      unlinkSync(storedPath)
+      expect((await page.request.get(artifactUrl(artifact))).status()).toBe(404)
+    } else {
+      writeFileSync(storedPath, 'corrupt artifact payload')
+      expect((await page.request.get(artifactUrl(artifact))).status()).toBe(409)
+    }
+  }
   await page.reload()
   await page.getByLabel('Active dataset').selectOption({ label: name })
   await page.getByRole('button', { name: 'Processing results', exact: true }).click()

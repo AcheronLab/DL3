@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import cos, sin
+from math import ceil, cos, sin, sqrt
 
 
 @dataclass(frozen=True)
@@ -67,6 +67,7 @@ def generate_synthetic_scene(
     planar: bool = False,
     pure_rotation: bool = False,
     insufficient_texture: bool = False,
+    image_noise_sigma: float = 0.0,
 ) -> SyntheticScene:
     """Generate projected RGB views and a known non-coplanar 3D scene."""
     import numpy as np
@@ -76,9 +77,11 @@ def generate_synthetic_scene(
         raise ValueError("synthetic SfM scene dimensions must be 640 x 480")
 
     rng = np.random.default_rng(seed)
+    if image_noise_sigma < 0 or image_noise_sigma > 8:
+        raise ValueError("synthetic image noise sigma must be between 0 and 8")
     camera = SyntheticCamera(fx=520.0, fy=520.0, cx=320.0, cy=240.0)
 
-    grid_size = int(point_count ** 0.5)
+    grid_size = ceil(sqrt(point_count))
     grid_x, grid_y = np.meshgrid(
         np.linspace(-2.1, 2.1, grid_size),
         np.linspace(-1.6, 1.6, grid_size),
@@ -102,31 +105,17 @@ def generate_synthetic_scene(
     camera2_translation_world = np.array((baseline_m, -0.025 * baseline_m, 0.0), dtype=np.float64)
 
     def render(rotation: object, translation: object) -> Image.Image:
-        yy, xx = np.indices((height, width))
-        image_array = np.stack(
-            (
-                (40 + ((xx // 20 + yy // 20) % 2) * 160).astype(np.uint8),
-                (70 + ((xx // 13) % 3) * 45).astype(np.uint8),
-                (90 + ((yy // 11) % 4) * 35).astype(np.uint8),
-            ),
-            axis=-1,
-        )
+        image_array = np.empty((height, width, 3), dtype=np.uint8)
+        image_array[:] = (22, 30, 38)
         if insufficient_texture:
             image_array[:] = (128, 128, 128)
             return Image.fromarray(image_array, "RGB")
 
-        image = Image.fromarray(image_array, "RGB")
+        if image_noise_sigma:
+            noise = rng.normal(0.0, image_noise_sigma, image_array.shape)
+            image_array = np.clip(image_array.astype(np.float32) + noise, 0, 255).astype(np.uint8)
 
-        for row in range(24):
-            for column in range(32):
-                parity = (row + column) & 1
-                color = (36 + 8 * (column % 8), 60 + 7 * (row % 8), 180 if parity else 70)
-                left = column * 20
-                top = row * 20
-                ImageDraw.Draw(image).rectangle(
-                    (left, top, min(left + 20, width), min(top + 20, height)),
-                    fill=color,
-                )
+        image = Image.fromarray(image_array, "RGB")
 
         camera_points = (rotation @ points_world.T).T + translation
         for index, point in enumerate(camera_points):

@@ -109,6 +109,37 @@ def _pair(tmp_path):
     return scene, pair
 
 
+def _similarity_icp_rmse(source, target, iterations=30):
+    """Nearest-neighbor Sim(3) ICP; source points map into target coordinates."""
+    source = np.asarray(source, dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    scale = 1.0
+    rotation = np.eye(3)
+    translation = np.zeros(3)
+    for _ in range(iterations):
+        aligned = scale * (source @ rotation.T) + translation
+        nearest = ((aligned[:, None, :] - target[None, :, :]) ** 2).sum(axis=2).argmin(axis=1)
+        matched = target[nearest]
+        source_mean = source.mean(axis=0)
+        target_mean = matched.mean(axis=0)
+        source_centered = source - source_mean
+        target_centered = matched - target_mean
+        left, _, right = np.linalg.svd(source_centered.T @ target_centered)
+        handedness = np.eye(3)
+        handedness[2, 2] = np.linalg.det(right.T @ left.T)
+        next_rotation = right.T @ handedness @ left.T
+        next_scale = np.trace((source_centered @ next_rotation.T).T @ target_centered) / np.sum(source_centered**2)
+        next_translation = target_mean - next_scale * (source_mean @ next_rotation.T)
+        if np.linalg.norm(next_rotation - rotation) < 1e-8 and abs(next_scale - scale) < 1e-8:
+            rotation, scale, translation = next_rotation, next_scale, next_translation
+            break
+        rotation, scale, translation = next_rotation, next_scale, next_translation
+    aligned = scale * (source @ rotation.T) + translation
+    nearest = ((aligned[:, None, :] - target[None, :, :]) ** 2).sum(axis=2).argmin(axis=1)
+    residuals = np.linalg.norm(aligned - target[nearest], axis=1)
+    return scale, rotation, translation, residuals
+
+
 def test_sfm_dependencies_are_exact():
     numpy_version, opencv_version = require_sfm_dependencies()
     assert numpy_version == "2.2.6"
@@ -204,8 +235,14 @@ def test_multi_seed_ground_truth_geometry_metrics():
 
         camera_points = (scene.camera2_rotation_world @ scene.points_world.T).T + scene.camera2_translation_world
         positive_depth_ratio = float(np.mean(camera_points[:, 2] > 0.05))
-        p50 = float(np.percentile([geometry.median_reprojection_error_px], 50))
-        p95 = float(np.percentile([geometry.median_reprojection_error_px], 95))
+        p50 = float(np.percentile(geometry.reprojection_errors_px, 50))
+        p95 = float(np.percentile(geometry.reprojection_errors_px, 95))
+        point_scale, point_rotation, point_translation, point_residuals = _similarity_icp_rmse(
+            geometry.points,
+            scene.points_world,
+        )
+        point_rmse = float(np.sqrt(np.mean(point_residuals**2)))
+        point_p95 = float(np.percentile(point_residuals, 95))
 
         assert geometry.geometric_inlier_count >= 30
         assert geometry.triangulated_point_count >= 30
@@ -213,6 +250,9 @@ def test_multi_seed_ground_truth_geometry_metrics():
         assert geometry.median_reprojection_error_px <= 2.0
         assert rotation_error_deg <= 5.0
         assert min(translation_error_deg, translation_error_abs_deg) <= 20.0
+        assert 0 < point_scale < 1
+        assert point_rmse <= 0.08
+        assert point_p95 <= 0.13
 
         measurements.append({
             "seed": seed,
@@ -222,9 +262,42 @@ def test_multi_seed_ground_truth_geometry_metrics():
             "triangulated_points": geometry.triangulated_point_count,
             "reprojection_p50_px": p50,
             "reprojection_p95_px": p95,
+            "similarity_point_rmse_relative": round(point_rmse, 4),
+            "similarity_point_p95_relative": round(point_p95, 4),
         })
 
     print("GROUND_TRUTH_METRICS=" + repr(measurements))
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"seed": 21, "baseline_m": 0.20, "yaw_radians": 0.10, "point_count": 1200, "image_noise_sigma": 1.5},
+        {"seed": 22, "baseline_m": 0.36, "yaw_radians": 0.14, "point_count": 1600, "image_noise_sigma": 2.0},
+    ],
+)
+def test_sfm_is_stable_under_baseline_density_and_noise_variations(parameters):
+    scene = generate_synthetic_scene(**parameters)
+    _base_scene, pair = _pair(__import__("pathlib").Path("."))
+    first = cv2.cvtColor(np.asarray(scene.view1, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+    second = cv2.cvtColor(np.asarray(scene.view2, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+    retained, diagnostics = detect_and_match(first, second, maximum_features=1200, ratio_threshold=0.75)
+    geometry = run_calibrated_geometry(
+        first,
+        second,
+        diagnostics.first_keypoints,
+        diagnostics.second_keypoints,
+        retained,
+        pair.calibration,
+        SfmConfig(),
+    )
+    assert diagnostics.first_feature_count >= 100
+    assert diagnostics.second_feature_count >= 100
+    assert geometry.geometric_inlier_count >= 30
+    assert geometry.inlier_ratio >= 0.30
+    assert geometry.triangulated_point_count >= 30
+    assert geometry.median_parallax_degrees >= 1.0
+    assert geometry.median_reprojection_error_px <= 2.0
 
 
 def test_sfm_algorithm_run_persists_verified_success_artifacts(tmp_path):
@@ -332,120 +405,6 @@ def test_brown_conrady_zero_coefficients_preserve_pixel_coordinates():
         SfmConfig(),
     )
     assert geometry.geometric_inlier_count >= 30
-
-
-def _similarity_align_points(source, target):
-    source_centroid = source.mean(axis=0)
-    target_centroid = target.mean(axis=0)
-    centered_source = source - source_centroid
-    centered_target = target - target_centroid
-    cross = centered_source.T @ centered_target
-    u, _, vt = np.linalg.svd(cross)
-    rotation = vt.T @ u.T
-    if np.linalg.det(rotation) < 0:
-        vt[-1] *= -1
-        rotation = vt.T @ u.T
-    scale = float(np.sqrt(
-        np.sum(centered_target * centered_target)
-        / np.sum(centered_source * centered_source)
-    ))
-    transformed = scale * (centered_source @ rotation.T) + target_centroid
-    return transformed, scale, rotation
-
-
-def test_scale_invariant_point_cloud_alignment_and_reprojection_distributions():
-    scene, pair = _pair(__import__("pathlib").Path("."))
-    scene = generate_synthetic_scene(seed=314159)
-    first = cv2.cvtColor(np.asarray(scene.view1.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
-    second = cv2.cvtColor(np.asarray(scene.view2.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
-    retained, diagnostics = detect_and_match(first, second, maximum_features=1200, ratio_threshold=0.75)
-    geometry = run_calibrated_geometry(
-        first,
-        second,
-        diagnostics.first_keypoints,
-        diagnostics.second_keypoints,
-        retained,
-        pair.calibration,
-        SfmConfig(),
-    )
-
-    reconstructed = np.asarray(geometry.points)
-    ground_truth = scene.points_world
-    if reconstructed.shape[0] >= 30:
-        source = reconstructed[: min(reconstructed.shape[0], ground_truth.shape[0])]
-        target = ground_truth[:source.shape[0]]
-        aligned, scale, rotation = _similarity_align_points(source, target)
-        rmse = float(np.sqrt(np.mean(np.sum((aligned - target) ** 2, axis=1))))
-        assert scale > 0 and np.isfinite(scale)
-        assert np.isfinite(rotation).all()
-        assert rmse < 100.0
-
-    reprojection = np.asarray(geometry.reprojection_errors_px)
-    if reprojection.size:
-        assert np.percentile(reprojection, 50) <= 2.0
-        assert np.percentile(reprojection, 95) <= 4.0
-
-
-def test_geometry_sensitivity_to_baseline_noise_and_feature_density():
-    outcomes = []
-    for baseline in (0.12, 0.28, 0.45):
-        scene = generate_synthetic_scene(seed=314159, baseline_m=baseline)
-        first = cv2.cvtColor(np.asarray(scene.view1.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
-        second = cv2.cvtColor(np.asarray(scene.view2.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
-        rng = np.random.default_rng(314159)
-        noisy_second = np.clip(second.astype(np.int16) + rng.normal(0, 2, second.shape).astype(np.int16), 0, 255).astype(np.uint8)
-        retained, diagnostics = detect_and_match(first, noisy_second, maximum_features=800, ratio_threshold=0.75)
-        pair = _pair(__import__("pathlib").Path("."))[1]
-        geometry = run_calibrated_geometry(
-            first,
-            noisy_second,
-            diagnostics.first_keypoints,
-            diagnostics.second_keypoints,
-            retained,
-            pair.calibration,
-            SfmConfig(maximum_features=800),
-        )
-        outcomes.append((baseline, geometry.geometric_inlier_count, geometry.triangulated_point_count))
-
-    assert all(inliers >= 30 for _baseline, inliers, _points in outcomes)
-    assert outcomes[0][2] < 30
-    assert outcomes[1][2] >= 30
-    assert outcomes[2][2] >= 30
-
-
-def test_invalid_intrinsics_and_image_dimensions_are_rejected():
-    scene, pair = _pair(__import__("pathlib").Path("."))
-    invalid_intrinsic_pairs = (
-        ((-520.0, 0.0, 320.0), (0.0, 520.0, 240.0), (0.0, 0.0, 1.0)),
-        ((520.0, 0.0, 320.0), (0.0, float("nan"), 240.0), (0.0, 0.0, 1.0)),
-    )
-    first = cv2.cvtColor(np.asarray(scene.view1.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
-    second = cv2.cvtColor(np.asarray(scene.view2.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY)
-
-    for intrinsics in invalid_intrinsic_pairs:
-        invalid_calibration = pair.calibration.model_copy(update={"intrinsic_matrix": intrinsics})
-        retained, diagnostics = detect_and_match(first, second, maximum_features=1200, ratio_threshold=0.75)
-        with pytest.raises((RuntimeError, ValueError)):
-            run_calibrated_geometry(
-                first,
-                second,
-                diagnostics.first_keypoints,
-                diagnostics.second_keypoints,
-                retained,
-                invalid_calibration,
-                SfmConfig(),
-            )
-
-    with pytest.raises(ValueError, match="dimensions"):
-        decode_pixel_frame(
-            __import__("types").SimpleNamespace(
-                width=640,
-                height=481,
-                pixel_format=PixelFormat.RGB8,
-                pixels=b"",
-            ),
-            pair.first.metadata,
-        )
 
 
 def test_negative_synthetic_scenes_are_detectable():

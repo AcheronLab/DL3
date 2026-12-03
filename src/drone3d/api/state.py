@@ -268,6 +268,7 @@ class ApplicationResultStore:
                 raise ApplicationStateError("reconstruction run to update was not found")
 
     def list_reconstruction_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
+        self.recover_interrupted_reconstruction_runs()
         with self._connection() as connection:
             rows = connection.execute(
                 "SELECT run_id, created_at, status, algorithm_id, result_json "
@@ -284,6 +285,35 @@ class ApplicationResultStore:
             }
             for row in rows
         ]
+
+    def recover_interrupted_reconstruction_runs(self, *, max_age_seconds: int = 900) -> int:
+        """Turn abandoned PENDING rows into explicit failures after a grace period."""
+        cutoff = datetime.now(timezone.utc).timestamp() - max_age_seconds
+        recovered = 0
+        with self._transaction() as connection:
+            rows = connection.execute(
+                "SELECT run_id, created_at, result_json FROM reconstruction_runs WHERE status='pending'"
+            ).fetchall()
+            for row in rows:
+                try:
+                    created_at = datetime.fromisoformat(row["created_at"]).timestamp()
+                except (TypeError, ValueError):
+                    created_at = 0.0
+                if created_at > cutoff:
+                    continue
+                result = json.loads(row["result_json"])
+                result["status"] = "failed"
+                result["issues"] = [{
+                    "reason": "interrupted_run",
+                    "message": "Reconstruction run was interrupted before a terminal result was saved.",
+                    "observation_id": None,
+                }]
+                connection.execute(
+                    "UPDATE reconstruction_runs SET status='failed', result_json=? WHERE run_id=? AND status='pending'",
+                    (json.dumps(result, sort_keys=True, separators=(",", ":")), row["run_id"]),
+                )
+                recovered += 1
+        return recovered
 
     def list_quality_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
         with self._connection() as connection:

@@ -216,7 +216,7 @@ error recovery, dataset switching, pagination, and responsive UI checks.
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Browser acceptance suite | `npm --prefix frontend run test:e2e` | Passed: **6 passed, 0 failed** in 26.8s. The script runs the TypeScript/Vite production build before Playwright. |
+| Browser acceptance suite | `npm --prefix frontend run test:e2e` | Passed: **7 passed, 0 failed** in 39.3s on the final current-checkout run. The script runs the TypeScript/Vite production build before Playwright. |
 | Browser/runtime versions | Node `v24.22.2`, npm `11.19.1`, Playwright `1.65.2`, Chromium `159.0.8154.6`, Vite `8.4.1`, TypeScript `5.6.3` | Verified from the running Chromium instance and installed frontend packages. |
 | Isolated backend | Playwright webServer starts Uvicorn on loopback with `DRONE3D_DATA_DIR` inside a generated temporary directory | Passed; actual API requests and package imports are used. Fixtures, database, payloads, and test artifacts are removed at teardown. |
 | Responsive UI | Chromium viewports `375 × 812`, `768 × 1024`, and `1440 × 900` | Passed: no horizontal overflow; navigation and active-dataset selector remain visible and switch datasets; image preview stays within the viewport. |
@@ -245,6 +245,24 @@ them with `npm --prefix frontend exec -- playwright install --with-deps chromium
 The suite was run in the current Linux dev container with Chromium installed.
 It does not perform screen-reader testing or certify production browser
 support beyond the pinned Chromium build; those remain limitations.
+
+Final Phase 2.8 verification against the current checkout:
+
+| Required check | Command | Result |
+| --- | --- | --- |
+| Python lock validation | `poetry check --lock` | Passed. |
+| Full Python suite | `poetry run pytest -q` | Passed: **140 passed** in 14.47s. |
+| Python compile | `poetry run python -m compileall -q src/drone3d tests` | Passed (exit 0). |
+| Frontend lock install | `npm --prefix frontend ci` | Passed: 75 packages installed; 0 audit findings. |
+| Frontend production build | `npm --prefix frontend run build` | Passed with Vite 8.4.1 and TypeScript 5.6.3. |
+| Frontend audit | `npm --prefix frontend audit` | Passed: **0 vulnerabilities**. |
+| Complete browser suite | `npm --prefix frontend run test:e2e` | Passed: **7 passed, 0 failed** in 39.3s using the real API and isolated temporary storage. |
+| Whitespace validation | `git diff --check` | Passed (exit 0). |
+
+The latest browser run recorded zero browser console errors and zero failed
+API responses in the normal dataset-to-processing flow. Deliberate invalid
+input, unavailable media, and network-interruption cases assert their explicit
+error feedback; image preview of corrupt bytes intentionally returns HTTP 415.
 
 ## 2026-12-02 — Phase 2.9 cross-layer release readiness
 

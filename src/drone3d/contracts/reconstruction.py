@@ -44,6 +44,7 @@ class ReconstructionFailureReason(str, Enum):
     UNSUPPORTED_DISTORTION = "unsupported_distortion"
     ALGORITHM_NOT_CONFIGURED = "algorithm_not_configured"
     ALGORITHM_NOT_AVAILABLE = "algorithm_not_available"
+    INTERRUPTED_RUN = "interrupted_run"
     INSUFFICIENT_FEATURES = "insufficient_features"
     INSUFFICIENT_MATCHES = "insufficient_matches"
     INSUFFICIENT_INLIERS = "insufficient_inliers"
@@ -231,6 +232,7 @@ class ReconstructionQuality(ContractModel):
     ratio_filtered_match_count: int | None = Field(default=None, ge=0)
     mutual_match_count: int | None = Field(default=None, ge=0)
     spatial_distribution_bins: int | None = Field(default=None, ge=0)
+    homography_inlier_ratio: float | None = Field(default=None, ge=0, le=1)
 
     @field_validator("median_reprojection_error_px", "median_parallax_degrees")
     @classmethod

@@ -1,5 +1,6 @@
 import sqlite3
 from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
@@ -65,7 +66,6 @@ def test_reconstruction_run_migrates_application_schema_v2_and_persists(tmp_path
     connection.execute("PRAGMA user_version = 2")
     connection.commit()
     connection.close()
-
     store = ApplicationResultStore(database_path)
     selection = ReconstructionInputSelection(
         dataset_id="dataset",
@@ -96,3 +96,29 @@ def test_reconstruction_run_migrates_application_schema_v2_and_persists(tmp_path
     connection = sqlite3.connect(database_path)
     assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
     connection.close()
+
+
+def test_stale_pending_reconstruction_is_recovered_as_interrupted_failure(tmp_path):
+    database_path = tmp_path / "application-state.sqlite3"
+    store = ApplicationResultStore(database_path)
+    selection = ReconstructionInputSelection(
+        dataset_id="dataset",
+        image_observation_ids=("frame-1", "frame-2"),
+    )
+    pending = ReconstructionRunResult(
+        dataset_id="dataset",
+        selection=selection,
+        status=ReconstructionStatus.PENDING,
+        algorithm_id="two_view_orb_sfm",
+    )
+    run_id = store.record_reconstruction(pending)
+    with sqlite3.connect(database_path) as connection:
+        old_time = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+        connection.execute(
+            "UPDATE reconstruction_runs SET created_at=? WHERE run_id=?",
+            (old_time, run_id),
+        )
+
+    history = store.list_reconstruction_for_dataset("dataset")
+    assert history[0]["status"] == "failed"
+    assert history[0]["result"]["issues"][0]["reason"] == "interrupted_run"

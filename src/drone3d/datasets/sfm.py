@@ -44,7 +44,7 @@ class SfmConfig:
     minimum_median_parallax_degrees: float = 1.0
     maximum_median_reprojection_error_px: float = 2.0
     maximum_depth_relative: float = 100.0
-    maximum_decoded_pixels: int = 40_000_000
+    maximum_homography_inlier_ratio: float = 0.45
 
 
 @dataclass(frozen=True)
@@ -81,8 +81,8 @@ class GeometryDiagnostics:
     points: object
     inlier_mask: object
     point_correspondence_ids: tuple[str, ...]
-    reprojection_errors_px: object
-    parallax_degrees: object
+    reprojection_errors_px: tuple[float, ...]
+    homography_inlier_ratio: float
 
 
 def _dependency_versions() -> tuple[str, str]:
@@ -251,22 +251,43 @@ def run_calibrated_geometry(
     first_points = np.asarray([first_keypoints[index].pt for index, _, _ in retained_matches], dtype=np.float64)
     second_points = np.asarray([second_keypoints[index].pt for _, index, _ in retained_matches], dtype=np.float64)
 
-    if calibration.distortion.model is DistortionModel.EQUIDISTANT_FISHEYE:
-        raise RuntimeError("equidistant fisheye distortion is unsupported")
     if calibration.distortion.model is DistortionModel.NONE:
         distortion = np.zeros(5, dtype=np.float64)
-    else:
+    elif calibration.distortion.model is DistortionModel.BROWN_CONRADY:
         coefficients = np.asarray(calibration.distortion.coefficients, dtype=np.float64)
         distortion = np.zeros(14, dtype=np.float64)
         distortion[:len(coefficients)] = coefficients
+    else:
+        raise ValueError(
+            f"unsupported camera distortion model: {calibration.distortion.model.value}"
+        )
+
+    if (first_gray.shape[1], first_gray.shape[0]) != (
+        calibration.resolution.width,
+        calibration.resolution.height,
+    ) or second_gray.shape != first_gray.shape:
+        raise ValueError("image dimensions do not match the calibrated resolution")
 
     intrinsic = np.asarray(calibration.intrinsic_matrix, dtype=np.float64)
-    if intrinsic.shape != (3, 3) or not np.all(np.isfinite(intrinsic)):
-        raise RuntimeError("calibration intrinsics must be finite 3x3 values")
-    if intrinsic[0, 0] <= 0 or intrinsic[1, 1] <= 0:
-        raise RuntimeError("calibration focal lengths must be positive")
     first_points = cv2.undistortPoints(first_points.reshape(-1, 1, 2), intrinsic, distortion, P=intrinsic).reshape(-1, 2)
     second_points = cv2.undistortPoints(second_points.reshape(-1, 1, 2), intrinsic, distortion, P=intrinsic).reshape(-1, 2)
+
+    homography, homography_mask = cv2.findHomography(
+        first_points.astype(np.float32),
+        second_points.astype(np.float32),
+        method=cv2.RANSAC,
+        ransacReprojThreshold=config.ransac_threshold_px,
+    )
+    homography_ratio = (
+        float(np.count_nonzero(homography_mask)) / len(retained_matches)
+        if homography is not None and homography_mask is not None and retained_matches
+        else 0.0
+    )
+    if homography_ratio >= config.maximum_homography_inlier_ratio:
+        raise RuntimeError(
+            f"degenerate geometry: homography support ratio {homography_ratio:.3f} "
+            f"meets/exceeds {config.maximum_homography_inlier_ratio:.3f}"
+        )
 
     essential, inlier_mask = cv2.findEssentialMat(
         first_points,
@@ -280,11 +301,7 @@ def run_calibrated_geometry(
     if essential is None or inlier_mask is None:
         raise RuntimeError("essential-matrix estimation failed")
 
-    mask = inlier_mask.ravel().astype(bool)
     recover_mask = inlier_mask.ravel().astype(np.uint8)
-    geometric_inliers = int(mask.sum())
-    inlier_ratio = geometric_inliers / max(len(retained_matches), 1)
-
     _, rotation, translation, pose_mask = cv2.recoverPose(
         essential,
         first_points,
@@ -292,6 +309,9 @@ def run_calibrated_geometry(
         intrinsic,
         mask=recover_mask,
     )
+    mask = pose_mask.ravel().astype(bool)
+    geometric_inliers = int(mask.sum())
+    inlier_ratio = geometric_inliers / max(len(retained_matches), 1)
 
     if not np.all(np.isfinite(rotation)) or not np.all(np.isfinite(translation)):
         raise RuntimeError("pose recovery produced non-finite values")
@@ -382,8 +402,8 @@ def run_calibrated_geometry(
         points=valid_points,
         inlier_mask=mask,
         point_correspondence_ids=point_correspondence_ids,
-        reprojection_errors_px=np.asarray(reprojection_errors, dtype=np.float64),
-        parallax_degrees=np.asarray(parallaxes, dtype=np.float64),
+        reprojection_errors_px=tuple(reprojection_errors),
+        homography_inlier_ratio=homography_ratio,
     )
 
 
@@ -447,16 +467,8 @@ class SfmAlgorithm:
             )
 
         try:
-            first_frame = decode_pixel_frame(
-                first_decoded,
-                pair.first.metadata,
-                maximum_pixels=self.config.maximum_decoded_pixels,
-            )
-            second_frame = decode_pixel_frame(
-                second_decoded,
-                pair.second.metadata,
-                maximum_pixels=self.config.maximum_decoded_pixels,
-            )
+            first_frame = decode_pixel_frame(first_decoded, pair.first.metadata)
+            second_frame = decode_pixel_frame(second_decoded, pair.second.metadata)
             first_gray = to_cv_gray(first_frame)
             second_gray = to_cv_gray(second_frame)
             retained, feature_diagnostics = detect_and_match(
@@ -487,6 +499,8 @@ class SfmAlgorithm:
             message = str(error)
             if "correspondences" in message:
                 reason = ReconstructionFailureReason.INSUFFICIENT_MATCHES
+            elif "degenerate geometry" in message:
+                reason = ReconstructionFailureReason.DEGENERATE_GEOMETRY
             return self._failure(pair, selection, reason, message)
         except (ValueError, cv2.error) as error:
             return self._failure(pair, selection, ReconstructionFailureReason.DEGENERATE_GEOMETRY, str(error))
@@ -529,13 +543,16 @@ class SfmAlgorithm:
         )
 
         correspondences: list[FeatureCorrespondence] = []
+        correspondence_ids: dict[int, str] = {}
         first_keypoints = feature_diagnostics.first_keypoints
         second_keypoints = feature_diagnostics.second_keypoints
         for index, (first_index, second_index, descriptor_distance) in enumerate(retained):
             first_point = first_keypoints[first_index].pt
             second_point = second_keypoints[second_index].pt
+            correspondence_id = f"correspondence-{index:06d}"
+            correspondence_ids[index] = correspondence_id
             correspondences.append(FeatureCorrespondence(
-                correspondence_id=f"correspondence-{index:06d}",
+                correspondence_id=correspondence_id,
                 first=FeatureObservation(
                     observation_id=pair.first.observation_id,
                     feature_index=first_index,
@@ -549,12 +566,13 @@ class SfmAlgorithm:
                     y_px=float(second_point[1]),
                 ),
                 descriptor_distance=descriptor_distance,
-                geometric_inlier=bool(geometry.inlier_mask[index]) if index < len(geometry.inlier_mask) else False,
+                geometric_inlier=bool(geometry.inlier_mask[index]),
             ))
 
         points: list[SparseReconstructionPoint] = []
         for index, point in enumerate(geometry.points):
-            correspondence_id = f"correspondence-{index:06d}" if index < len(correspondences) else f"point-{index:06d}"
+            source_match_index = int(geometry.point_correspondence_ids[index].split("-")[-1])
+            correspondence_id = correspondence_ids[source_match_index]
             points.append(SparseReconstructionPoint(
                 point_id=f"point-{index:06d}",
                 coordinates_relative=Vector3(x=float(point[0]), y=float(point[1]), z=float(point[2])),
@@ -627,10 +645,33 @@ class SfmAlgorithm:
         reason: ReconstructionFailureReason,
         message: str,
     ) -> ReconstructionRunResult:
+        failed_reasons = {
+            ReconstructionFailureReason.POSE_RECOVERY_FAILED,
+            ReconstructionFailureReason.TRIANGULATION_FAILED,
+            ReconstructionFailureReason.SOURCE_INTEGRITY_FAILURE,
+            ReconstructionFailureReason.DECODE_FAILURE,
+            ReconstructionFailureReason.INVALID_SOURCE_REFERENCE,
+        }
+        unavailable_reasons = {
+            ReconstructionFailureReason.UNSUPPORTED_IMAGE_FORMAT,
+            ReconstructionFailureReason.UNSUPPORTED_DISTORTION,
+            ReconstructionFailureReason.INVALID_INTRINSICS,
+            ReconstructionFailureReason.INVALID_CALIBRATION,
+            ReconstructionFailureReason.DIMENSION_MISMATCH,
+        }
+        status = (
+            ReconstructionStatus.QUALITY_REJECTED
+            if reason is ReconstructionFailureReason.DEGENERATE_GEOMETRY
+            else ReconstructionStatus.FAILED
+            if reason in failed_reasons
+            else ReconstructionStatus.NOT_AVAILABLE
+            if reason in unavailable_reasons
+            else ReconstructionStatus.INSUFFICIENT_DATA
+        )
         return ReconstructionRunResult(
             dataset_id=pair.first.dataset_id,
             selection=selection,
-            status=ReconstructionStatus.INSUFFICIENT_DATA,
+            status=status,
             sources=(pair.first, pair.second),
             selected_pair=pair,
             algorithm_id=ALGORITHM_ID,
@@ -654,6 +695,7 @@ class SfmAlgorithm:
             ratio_filtered_match_count=feature_diagnostics.ratio_filtered_match_count,
             mutual_match_count=feature_diagnostics.mutual_match_count,
             spatial_distribution_bins=feature_diagnostics.spatial_bin_count,
+            homography_inlier_ratio=geometry.homography_inlier_ratio,
         )
 
     def _write_artifacts(
