@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Protocol
 from importlib.metadata import PackageNotFoundError
 
@@ -11,6 +13,7 @@ from drone3d.contracts.reconstruction import (
     ReconstructionFailureReason,
     ReconstructionImageSource,
     ReconstructionInputSelection,
+    ReconstructionGeometryRepresentation,
     ReconstructionIssue,
     ReconstructionPreflightResult,
     ReconstructionPreflightStatus,
@@ -29,11 +32,50 @@ from .reader import (
 )
 
 
+@dataclass(frozen=True)
+class ReconstructionAdapterIdentity:
+    adapter_id: str
+    name: str
+    version: str | None = None
+
+
+@dataclass(frozen=True)
+class ReconstructionAdapterCapabilities:
+    supports_calibration: bool = True
+    supports_sparse_geometry: bool = False
+    supports_dense_geometry: bool = False
+    supports_depth_maps: bool = False
+    supports_camera_poses: bool = False
+    supports_multiple_images: bool = False
+    geometry_representations: tuple[ReconstructionGeometryRepresentation, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReconstructionAdapterInputRequirements:
+    minimum_images: int = 1
+    maximum_images: int | None = None
+    requires_calibration: bool = False
+    supported_image_formats: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReconstructionAdapterRequest:
+    selection: ReconstructionInputSelection
+    sources: tuple[ReconstructionImageSource, ...]
+    selected_pair: SelectedImagePair | None = None
+    run_id: str | None = None
+
+
 class ReconstructionAlgorithm(Protocol):
-    """Algorithm adapter contract. No implementation is bundled here."""
+    """Model-independent execution boundary for reconstruction adapters."""
 
     algorithm_id: str
     algorithm_version: str | None
+    adapter_identity: ReconstructionAdapterIdentity
+    adapter_capabilities: ReconstructionAdapterCapabilities
+    adapter_input_requirements: ReconstructionAdapterInputRequirements
+
+    def execute(self, request: ReconstructionAdapterRequest) -> ReconstructionRunResult: ...
 
     def run(self, pair: SelectedImagePair) -> ReconstructionRunResult: ...
 
@@ -43,6 +85,28 @@ class NotImplementedReconstructionAlgorithm:
 
     algorithm_id = "unconfigured"
     algorithm_version = None
+    adapter_identity = ReconstructionAdapterIdentity("unconfigured", "Unconfigured")
+    adapter_capabilities = ReconstructionAdapterCapabilities()
+    adapter_input_requirements = ReconstructionAdapterInputRequirements()
+
+    def execute(self, request: ReconstructionAdapterRequest) -> ReconstructionRunResult:
+        pair = request.selected_pair
+        if pair is None:
+            return ReconstructionRunResult(
+                dataset_id=request.selection.dataset_id,
+                selection=request.selection,
+                status=ReconstructionStatus.NOT_IMPLEMENTED,
+                sources=request.sources,
+                algorithm_id=self.algorithm_id,
+                algorithm_version=self.algorithm_version,
+                issues=(
+                    ReconstructionIssue(
+                        reason=ReconstructionFailureReason.ALGORITHM_NOT_CONFIGURED,
+                        message="No reconstruction algorithm is configured for this run.",
+                    ),
+                ),
+            )
+        return self.run(pair)
 
     def run(self, pair: SelectedImagePair) -> ReconstructionRunResult:
         sources = (
@@ -69,6 +133,46 @@ class NotImplementedReconstructionAlgorithm:
                 ),
             ),
         )
+
+
+class UnavailableReconstructionAdapter:
+    algorithm_id: str
+    algorithm_version = None
+    adapter_identity: ReconstructionAdapterIdentity
+    adapter_capabilities = ReconstructionAdapterCapabilities()
+    adapter_input_requirements = ReconstructionAdapterInputRequirements()
+
+    def __init__(self, adapter_id: str) -> None:
+        self.algorithm_id = adapter_id
+        self.adapter_identity = ReconstructionAdapterIdentity(adapter_id, "Unavailable adapter")
+
+    def execute(self, request: ReconstructionAdapterRequest) -> ReconstructionRunResult:
+        return ReconstructionRunResult(
+            dataset_id=request.selection.dataset_id,
+            selection=request.selection,
+            status=ReconstructionStatus.NOT_AVAILABLE,
+            sources=request.sources,
+            selected_pair=request.selected_pair,
+            algorithm_id=self.algorithm_id,
+            algorithm_version=None,
+            issues=(
+                ReconstructionIssue(
+                    reason=ReconstructionFailureReason.ALGORITHM_NOT_AVAILABLE,
+                    message=f"Reconstruction adapter is unavailable: {self.algorithm_id}",
+                ),
+            ),
+        )
+
+    def run(self, pair: SelectedImagePair) -> ReconstructionRunResult:
+        return self.execute(ReconstructionAdapterRequest(
+            selection=ReconstructionInputSelection(
+                dataset_id=pair.dataset_id if hasattr(pair, "dataset_id") else pair.first.dataset_id,
+                image_observation_ids=(pair.first.observation_id, pair.second.observation_id),
+                calibration_observation_id=pair.calibration_observation_id,
+            ),
+            sources=(pair.first, pair.second),
+            selected_pair=pair,
+        ))
 
 
 class ReconstructionPreflight:
@@ -397,11 +501,16 @@ class ReconstructionService:
         *,
         decoder: ImageDecoder | None = None,
         algorithm: ReconstructionAlgorithm | None = None,
+        adapter_id: str | None = None,
         artifact_root: object | None = None,
+        run_id: str | None = None,
     ) -> None:
         self.preflight = ReconstructionPreflight(reader, decoder=decoder)
+        self.run_id = run_id
         if algorithm is not None:
             self.algorithm = algorithm
+        elif adapter_id not in (None, "two_view_orb_sfm"):
+            self.algorithm = UnavailableReconstructionAdapter(adapter_id)
         else:
             try:
                 from .sfm import SfmAlgorithm
@@ -456,12 +565,197 @@ class ReconstructionService:
                 ),
             )
 
+        requirements = self.algorithm.adapter_input_requirements
+        image_count = len(selection.image_observation_ids)
+        if image_count < requirements.minimum_images or (
+            requirements.maximum_images is not None
+            and image_count > requirements.maximum_images
+        ):
+            return preflight, ReconstructionRunResult(
+                dataset_id=selection.dataset_id,
+                selection=selection,
+                status=ReconstructionStatus.NOT_AVAILABLE,
+                sources=preflight.sources,
+                algorithm_id=self.algorithm.algorithm_id,
+                algorithm_version=self.algorithm.algorithm_version,
+                issues=(
+                    ReconstructionIssue(
+                        reason=ReconstructionFailureReason.INVALID_SOURCE_REFERENCE,
+                        message="Selected observation count is outside the adapter input requirements.",
+                    ),
+                ),
+            )
+        if requirements.requires_calibration and selection.calibration_observation_id is None:
+            return preflight, ReconstructionRunResult(
+                dataset_id=selection.dataset_id,
+                selection=selection,
+                status=ReconstructionStatus.NOT_AVAILABLE,
+                sources=preflight.sources,
+                algorithm_id=self.algorithm.algorithm_id,
+                algorithm_version=self.algorithm.algorithm_version,
+                issues=(
+                    ReconstructionIssue(
+                        reason=ReconstructionFailureReason.MISSING_CALIBRATION,
+                        message="The selected reconstruction adapter requires calibration.",
+                    ),
+                ),
+            )
+
         pair = preflight.selected_pair
         if pair is None:
             raise RuntimeError("ready reconstruction preflight has no selected pair")
-        result = self.algorithm.run(pair)
+        if hasattr(self.algorithm, "execute"):
+            result = self.algorithm.execute(ReconstructionAdapterRequest(
+                selection=selection,
+                sources=preflight.sources,
+                selected_pair=pair,
+                run_id=self.run_id,
+            ))
+        else:
+            result = self.algorithm.run(pair)
+        if result.status is ReconstructionStatus.SUCCEEDED:
+            capabilities = self.algorithm.adapter_capabilities
+            metadata = result.metadata
+            if metadata is not None:
+                unsupported = tuple(
+                    representation
+                    for representation in metadata.geometry_representations
+                    if representation not in capabilities.geometry_representations
+                )
+                if unsupported:
+                    return preflight, ReconstructionRunResult(
+                        dataset_id=result.dataset_id,
+                        selection=result.selection,
+                        status=ReconstructionStatus.FAILED,
+                        sources=result.sources,
+                        algorithm_id=result.algorithm_id,
+                        algorithm_version=result.algorithm_version,
+                        issues=(
+                            ReconstructionIssue(
+                                reason=ReconstructionFailureReason.INVALID_SOURCE_REFERENCE,
+                                message="Adapter result declared geometry representations outside its capabilities.",
+                            ),
+                        ),
+                    )
         if result.status is ReconstructionStatus.SUCCEEDED and isinstance(
             self.algorithm, NotImplementedReconstructionAlgorithm
         ):
             raise RuntimeError("unconfigured reconstruction algorithm cannot succeed")
         return preflight, result
+
+
+class ReconstructionExecutionService:
+    """Own PENDING/RUNNING/terminal reconstruction lifecycle transitions."""
+
+    def __init__(
+        self,
+        reader: DatasetReader,
+        run_store: object,
+        *,
+        decoder: ImageDecoder | None = None,
+        adapter_id: str | None = None,
+        artifact_root: object | None = None,
+    ) -> None:
+        self.reader = reader
+        self.run_store = run_store
+        self.decoder = decoder
+        self.adapter_id = adapter_id
+        self.artifact_root = artifact_root
+
+    def execute(self, selection: ReconstructionInputSelection) -> tuple[str, ReconstructionRunResult]:
+        adapter_name = self.adapter_id or "two_view_orb_sfm"
+        pending = ReconstructionRunResult(
+            dataset_id=selection.dataset_id,
+            selection=selection,
+            status=ReconstructionStatus.PENDING,
+            algorithm_id=adapter_name,
+        )
+        run_id = self.run_store.record_reconstruction(pending)
+
+        started_at = datetime.now(timezone.utc).isoformat()
+        running = pending.model_copy(update={
+            "status": ReconstructionStatus.RUNNING,
+            "started_at": started_at,
+        })
+        try:
+            self.run_store.update_reconstruction(run_id, running)
+        except Exception as error:
+            failed = pending.model_copy(update={
+                "status": ReconstructionStatus.FAILED,
+                "started_at": started_at,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+                "issues": (ReconstructionIssue(
+                    reason=ReconstructionFailureReason.TERMINAL_STATE_PERSISTENCE_FAILED,
+                    message=f"Failed to persist RUNNING reconstruction state: {error}",
+                ),),
+            })
+            try:
+                self.run_store.update_reconstruction(run_id, failed)
+            except Exception:
+                pass
+            return run_id, failed
+
+        try:
+            _preflight, result = ReconstructionService(
+                self.reader,
+                decoder=self.decoder,
+                adapter_id=self.adapter_id,
+                artifact_root=self.artifact_root,
+                run_id=run_id,
+            ).run(selection)
+        except Exception as error:
+            result = ReconstructionRunResult(
+                dataset_id=selection.dataset_id,
+                selection=selection,
+                status=ReconstructionStatus.FAILED,
+                sources=(),
+                algorithm_id=adapter_name,
+                issues=(ReconstructionIssue(
+                    reason=ReconstructionFailureReason.POSE_RECOVERY_FAILED,
+                    message=str(error),
+                ),),
+            )
+
+        terminal = result.model_copy(update={
+            "started_at": started_at,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        try:
+            self.run_store.update_reconstruction(run_id, terminal)
+        except Exception as error:
+            if terminal.status is ReconstructionStatus.SUCCEEDED:
+                try:
+                    from .artifacts import ReconstructionArtifactStore
+
+                    store = ReconstructionArtifactStore(self.artifact_root)
+                    referenced_digests: set[str] = set()
+                    for existing in self.run_store.list_reconstruction_for_dataset(selection.dataset_id):
+                        existing_result = existing.get("result", {})
+                        referenced_digests.update(
+                            artifact.get("sha256")
+                            for artifact in existing_result.get("artifacts", [])
+                            if isinstance(artifact.get("sha256"), str)
+                        )
+                    store.cleanup_unreferenced(
+                        dataset_id=selection.dataset_id,
+                        referenced_sha256=referenced_digests,
+                    )
+                except Exception:
+                    pass
+            failed = terminal.model_copy(update={
+                "status": ReconstructionStatus.FAILED,
+                "artifacts": (),
+                "points": (),
+                "camera_poses": (),
+                "coordinate_frame": None,
+                "issues": (ReconstructionIssue(
+                    reason=ReconstructionFailureReason.TERMINAL_STATE_PERSISTENCE_FAILED,
+                    message=f"Failed to persist terminal reconstruction state: {error}",
+                ),),
+            })
+            try:
+                self.run_store.update_reconstruction(run_id, failed)
+            except Exception:
+                pass
+            return run_id, failed
+        return run_id, terminal

@@ -294,7 +294,7 @@ test('successful synthetic two-view reconstruction persists and exposes artifact
   await expect(page.locator('.geometry-diagnostics')).toContainText(
     `${(savedQuality.positive_depth_support_ratio * 100).toFixed(1)}%`,
   )
-}
+})
 
 test('false synthetic pose is rejected with persisted diagnostics and no success artifacts', async ({
   page,

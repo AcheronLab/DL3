@@ -546,7 +546,19 @@ def test_successful_reconstruction_artifacts_download_and_reject_failed_runs(tmp
     assert quality["second_inlier_spatial_bin_count"] >= 6
     assert quality["first_inlier_hull_area_ratio"] >= 0.25
     assert quality["second_inlier_hull_area_ratio"] >= 0.25
+    metadata = successful_run["result"]["metadata"]
+    assert metadata["scale_status"] == "unknown"
+    assert metadata["geometry_representations"] == [
+        "sparse_point_cloud",
+        "camera_trajectory",
+    ]
+    assert metadata["algorithm"]["algorithm_name"] == "two_view_orb_sfm"
+    assert metadata["coordinate"]["kind"] == "local_reconstruction"
+    assert metadata["coordinate"]["unit"] == "relative_unknown"
+    assert metadata["execution_environment"]["backend"] == "cpu"
     run_id = successful_run["run_id"]
+    assert all(artifact["run_id"] == run_id for artifact in successful_run["result"]["artifacts"])
+    assert all(artifact["dataset_id"] == dataset_id for artifact in successful_run["result"]["artifacts"])
     saved_runs = client.get(
         f"/api/datasets/{dataset_id}/reconstruction/runs"
     ).json()
@@ -614,6 +626,69 @@ def test_successful_reconstruction_artifacts_download_and_reject_failed_runs(tmp
         f"/api/datasets/{dataset_id}/reconstruction/runs/missing/artifacts/{'0' * 64}"
     )
     assert missing.status_code == 404
+
+
+def test_unavailable_reconstruction_adapter_is_explicit(tmp_path):
+    client = TestClient(create_app(tmp_path / "application"))
+    dataset_id = client.post(
+        "/api/datasets",
+        json={"dataset_id": "adapter-missing", "name": "Missing adapter"},
+    ).json()["dataset_id"]
+    imported = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=_synthetic_reconstruction_package_bytes(),
+        headers={"content-type": "application/zip"},
+    )
+    assert imported.status_code == 200
+
+    response = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/run",
+        json={
+            "dataset_id": dataset_id,
+            "adapter_id": "not-installed",
+            "image_observation_ids": ["frame-1", "frame-2"],
+            "calibration_observation_id": "calibration-synthetic",
+        },
+    )
+    assert response.status_code == 200
+    run = response.json()
+    assert run["result"]["status"] == "not_available"
+    assert run["result"]["issues"][0]["reason"] == "algorithm_not_available"
+
+
+def test_artifact_creation_failure_is_terminal_failed_without_artifacts(tmp_path, monkeypatch):
+    client = TestClient(create_app(tmp_path / "application"))
+    dataset_id = client.post(
+        "/api/datasets",
+        json={"dataset_id": "artifact-failure", "name": "Artifact failure"},
+    ).json()["dataset_id"]
+    imported = client.post(
+        f"/api/datasets/{dataset_id}/import",
+        content=_synthetic_reconstruction_package_bytes(),
+        headers={"content-type": "application/zip"},
+    )
+    assert imported.status_code == 200
+
+    from drone3d.datasets.sfm import SfmAlgorithm
+
+    def fail_artifacts(self, **kwargs):
+        raise OSError("forced artifact creation failure")
+
+    monkeypatch.setattr(SfmAlgorithm, "_write_artifacts", fail_artifacts)
+    response = client.post(
+        f"/api/datasets/{dataset_id}/reconstruction/run",
+        json={
+            "dataset_id": dataset_id,
+            "image_observation_ids": ["frame-1", "frame-2"],
+            "calibration_observation_id": "calibration-synthetic",
+        },
+    )
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["status"] == "failed"
+    assert result["artifacts"] == []
+    assert result["points"] == []
+    assert result["issues"][0]["reason"] == "artifact_creation_failed"
 
 
 def test_false_pose_is_quality_rejected_and_diagnostics_survive_sqlite_reload(tmp_path):

@@ -490,6 +490,164 @@ installed. CUDA and ROCm were not assumed or claimed.
 The browser suite uses the real API, generates local valid/invalid/corrupt
 packages, and cleans up its temporary database, payloads, and results.
 
+## 2026-12-06 - Phase 3.7D-H persistence and RPE hardening
+
+Actual temporary SQLite databases verify schema versions 1, 2, 3, and 4; legacy
+reconstruction JSON remains unchanged; repeated initialization remains idempotent;
+and unsupported future schemas are rejected. Synthetic RPE tests verify prediction
+order, reversed ground-truth storage, missing intermediate frames, irregular IDs,
+duplicates, and translation/rotation direction.
+
+| Check | Result |
+|---|---|
+| Full Python suite | Passed: **191 passed**. |
+| Poetry lock | Passed: **All set!** |
+| Python compilation | Passed. |
+| NumPy/cv2/PyTorch import guards | Passed. |
+| `git diff --check` | Passed. |
+
+## 2026-12-06 - Phase 3.7D evaluation orchestration and persistence
+
+| Check | Result |
+|---|---|
+| Focused evaluation orchestration/persistence/geometry tests | Run in the full suite. |
+| RPE missing-gap and irregular-ID regression coverage | Added synthetic coverage. |
+| Schema migration from v3 to v4 | Added deterministic state-store coverage. |
+| Terminal evaluation immutability | Duplicate evaluation ID insertion rejected. |
+| Full Python suite | Passed: **182 passed**. |
+| Poetry lock | Passed: **All set!** |
+| Python compilation | Passed. |
+| Evaluation/persistence optional-dependency import guard | NumPy, cv2, and PyTorch remained unloaded. |
+| `git diff --check` | Passed. |
+
+## 2026-12-06 - Phase 3.7C metric engine
+
+| Check | Result |
+|---|---|
+| Metric engine, ATE/RPE, correspondence, and legacy geometry tests | Passed: **28 passed**. |
+| Full Python suite | Passed: **178 passed**. |
+| Poetry lock | Passed: **All set!** |
+| Python compilation | Passed. |
+| `git diff --check` | Passed. |
+
+Phase 3.7C implements ATE wrapping and RPE with explicit direct SE(3) relative
+transform conventions. Existing ATE/depth calculations were not modified.
+Benchmark execution, evaluation persistence/API, and timestamp-based RPE remain
+deferred.
+
+## 2026-12-06 - Phase 3.7B evaluation core contracts
+
+| Check | Result |
+|---|---|
+| Evaluation core and legacy geometry tests | Passed: **21 passed**. |
+| Full Python suite | Passed: **172 passed**. |
+| Poetry lock | Passed: **All set!** |
+| Python compilation | Passed. |
+| `git diff --check` | Passed. |
+
+Phase 3.7B implements dependency-free core contracts and frame-ID correspondence
+only. Existing ATE/depth metric calculations are unchanged. Evaluation storage,
+API routes, timestamp matching, RPE, and benchmark execution remain deferred.
+
+## 2026-12-06 - Phase 3.7A evaluation architecture audit
+
+Documentation-only verification: no runtime source or test files were changed;
+`git diff --check` passed; no dependencies, datasets, model weights, or commits
+were introduced. The new architecture document inventories implemented ATE and
+depth evaluators, missing RPE and benchmark persistence, and a separate Saru
+compatibility boundary. The separate Saru workspace was not available for
+repository-specific interface inspection.
+
+## 2026-12-06 - Phase 3.6D execution lifecycle
+
+| Check | Result |
+|---|---|
+| Full Python suite | Passed: **161 passed**. |
+| Lifecycle transitions and stale RUNNING recovery | Added and passed. |
+| Terminal-persistence compensation | Added and passed. |
+| Sfm/API/adapter compatibility | Existing focused suites preserved. |
+| C++ configure/build/CTest | Passed: **1/1** smoke test. |
+| Frontend production build | Passed. |
+| npm audit | Passed: **0 vulnerabilities**. |
+| Playwright real-backend suite | Passed: **8/8** Chromium tests. |
+| Poetry lock, compilation, and `git diff --check` | Passed. |
+
+The implementation provides deterministic local recovery for stale PENDING or
+RUNNING rows after 15 minutes. It does not provide exactly-once execution,
+process-crash atomicity, or cancellation. Terminal rows are not overwritten.
+
+## 2026-12-06 - Phase 3.6C artifact storage
+
+| Check | Result |
+|---|---|
+| Full Python suite | Passed: **158 passed**. |
+| Generic kinds, shared payload digests, cleanup, and legacy metadata | Added focused temporary-store coverage. |
+| Sfm PLY/manifest/download compatibility | Existing API and SfM regressions preserved. |
+| Shared storage optional dependency import | NumPy and cv2 remain unloaded. |
+| `git diff --check` | Passed. |
+
+Phase 3.6C separates serialization from shared payload persistence and adds
+run/dataset/source/frame/scale provenance to artifact metadata. Existing PLY,
+manifest, download, and content-addressed behavior remain compatible.
+
+## 2026-12-06 - Phase 3.6B adapter interface
+
+| Check | Result |
+|---|---|
+| Adapter, Sfm, API, reconstruction, and contract suite | Passed: **57 passed**. |
+| Unknown adapter API behavior | Passed: explicit `not_available` / `algorithm_not_available`. |
+| Existing Sfm success and rejection behavior | Preserved through focused API/SfM tests. |
+| Shared reconstruction import boundary | NumPy and cv2 remain unloaded by normal application imports. |
+| `git diff --check` | Passed. |
+
+Phase 3.6B adds adapter selection and capability declarations while retaining
+existing PLY/manifest, SQLite, API, and two-view Sfm behavior. No additional
+reconstruction algorithm or plugin framework was added.
+
+## 2026-12-06 - Phase 3.6A canonical metadata contracts
+
+| Check | Result |
+|---|---|
+| Metadata contract and SQLite/API compatibility tests | Passed: **18 focused tests**. |
+| Full Python suite | Passed: **151 passed**. |
+| Normal import optional dependency check | NumPy and cv2 remain unloaded. |
+| `git diff --check` | Passed. |
+
+Phase 3.6A added only additive reconstruction metadata. It did not change the
+existing two-view success shape, pose semantics, PLY format, or algorithm logic.
+Legacy persisted runs deserialize with no fabricated metadata.
+
+## 2026-12-06 - Phase 3.6 architecture audit
+
+No application code or contracts changed. Documentation validation included
+`git diff --check` and section-presence verification for
+[RECONSTRUCTION_ARCHITECTURE.md](RECONSTRUCTION_ARCHITECTURE.md).
+Existing Phase 3.5 runtime behavior remains unchanged. Re-run the existing
+relevant tests only if implementation work is added in a later phase.
+
+## 2026-12-06 - Phase 3.5 integration verification
+
+| Check | Command | Result |
+|---|---|---|
+| Full Python suite | `poetry run pytest -q` | Passed: **145 passed**. |
+| Focused reconstruction/API suite | `poetry run pytest -q tests/test_sfm.py tests/test_reconstruction.py tests/test_api.py` | Passed: **41 passed** before the final artifact-lifecycle regression; the full suite rerun included the new test. |
+| Lock and project validation | `poetry check --lock` | Passed: **All set!** |
+| Python compilation | `poetry run python -m compileall -q src tests` | Passed. |
+| Normal application import | `poetry run python` importing `drone3d.api.application` | Passed: NumPy and cv2 remained unloaded. |
+| C++ configure/build/CTest | CMake release build plus CTest | Passed: **1/1** smoke test. |
+| Frontend production build | `npm --prefix frontend run build` | Passed. |
+| Frontend audit | `npm --prefix frontend audit` | Passed: **0 vulnerabilities**. |
+| Playwright real-backend suite | `npm --prefix frontend run test:e2e` | Passed: **8/8** Chromium tests against Uvicorn. |
+| Diff formatting | `git diff --check` | Passed. |
+
+Phase 3.5 verified synthetic success/rejection diagnostics, SQLite restart
+persistence, manifest/PLY downloads, frontend history/reload behavior, and
+explicit artifact-creation failure classification. It also fixed the browser
+spec and lifecycle reporting defects found during verification. These results
+are synthetic and browser/API evidence only; they are not real-world reconstruction
+validation or crash-recovery guarantees. Existing PENDING recovery remains a
+15-minute, age-based incomplete-run recovery mechanism.
+
 The clean Python install and full test suite emitted one non-failing
 `StarletteDeprecationWarning`: `starlette.testclient` currently supports the
 installed `httpx` path but recommends migrating to `httpx2`. Tests pass with

@@ -372,3 +372,26 @@ frontend 3D dependency is approved merely by this document.
 - Decide after the two-view tests whether the next increment is incremental
   PnP registration and bundle adjustment or COLMAP interoperability. Learned
   methods remain a separate model/license/backend decision.
+
+## Phase 3.5 integration verification
+
+The positive-depth support ratio, first/second inlier spatial-bin counts, and
+first/second inlier convex-hull area ratios are calculated by the calibrated
+SfM geometry pass, copied into `ReconstructionQuality`, persisted in
+`reconstruction_runs.result_json`, returned by the API, and rendered in frontend
+run history. Rejected runs retain these diagnostics while storing no points,
+camera poses, or downloadable artifacts.
+
+Synthetic success and false-pose/spatial-concentration rejection are verified
+through API and Chromium Playwright tests. This evidence does not certify
+reconstruction accuracy on real drone imagery. A stale PENDING run is recovered
+only after the existing grace period into an explicit interrupted-run failure;
+there is no stronger process/crash transaction guarantee. Artifact creation
+cleans newly-created payloads on failure, and persistence failure cleanup removes
+only unreferenced content-addressed payload digests so shared artifacts remain
+intact.
+
+Stable source observation IDs and payload hashes, ordered feature correspondences,
+local-camera pose semantics, unknown-relative translation scale, and run-local
+algorithm/configuration metadata remain compatible with later scientific
+evaluation. No Saru-specific adapter or metric has been added.

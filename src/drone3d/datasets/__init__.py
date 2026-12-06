@@ -67,9 +67,15 @@ from .temporal import (
     TimestampAlignment,
 )
 from .synchronization import MatchKind, SynchronizedGroup, iter_synchronized_groups
+from .artifacts import ArtifactWriteRequest, ReconstructionArtifactStore
 from .sequences import FrameSequence, iter_frame_sequences
 from .reconstruction import (
     NotImplementedReconstructionAlgorithm,
+    ReconstructionAdapterCapabilities,
+    ReconstructionAdapterIdentity,
+    ReconstructionAdapterInputRequirements,
+    ReconstructionAdapterRequest,
+    ReconstructionExecutionService,
     ReconstructionAlgorithm,
     ReconstructionPreflight,
     ReconstructionService,
@@ -166,11 +172,17 @@ __all__ = [
     "MediaPipelineError",
     "MediaProcessingErrorCode",
     "MediaProcessingErrorInfo",
+    "ArtifactWriteRequest",
     "MediaProcessingResult",
     "MediaProcessingStatus",
     "MediaSourceReference",
     "MissingPayloadError",
     "NotImplementedReconstructionAlgorithm",
+    "ReconstructionAdapterCapabilities",
+    "ReconstructionAdapterIdentity",
+    "ReconstructionAdapterInputRequirements",
+    "ReconstructionAdapterRequest",
+    "ReconstructionExecutionService",
     "PayloadError",
     "PayloadIntegrityError",
     "PayloadReference",
@@ -184,6 +196,7 @@ __all__ = [
     "QualityProfile",
     "ReadinessRequirement",
     "ReconstructionAlgorithm",
+    "ReconstructionArtifactStore",
     "ReconstructionPreflight",
     "ReconstructionService",
     "StagedPayload",

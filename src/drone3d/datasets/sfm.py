@@ -10,17 +10,33 @@ from typing import Any
 from drone3d.contracts.calibration import DistortionModel
 from drone3d.contracts.geometry import Matrix3x3, Vector3
 from drone3d.contracts.image import PixelFormat
+from drone3d.contracts.primitives import ScaleStatus
+from drone3d.datasets.artifacts import ArtifactWriteRequest, ReconstructionArtifactStore
+from drone3d.datasets.reconstruction import (
+    ReconstructionAdapterCapabilities,
+    ReconstructionAdapterIdentity,
+    ReconstructionAdapterInputRequirements,
+    ReconstructionAdapterRequest,
+)
 from drone3d.contracts.reconstruction import (
     FeatureCorrespondence,
     FeatureObservation,
     ReconstructionArtifactKind,
     ReconstructionArtifactMetadata,
+    ReconstructionAlgorithmIdentity,
     ReconstructionCoordinateFrame,
+    ReconstructionCoordinateKind,
+    ReconstructionCoordinateSemantics,
+    ReconstructionCoordinateUnit,
     ReconstructionFailureReason,
     ReconstructionIssue,
+    ReconstructionExecutionEnvironment,
+    ReconstructionGeometryRepresentation,
     ReconstructionInputSelection,
+    ReconstructionMetadata,
     ReconstructionQuality,
     ReconstructionRunResult,
+    ReconstructionPoseDirection,
     ReconstructionStatus,
     RelativeCameraPose,
     SelectedImagePair,
@@ -525,6 +541,28 @@ class SfmAlgorithm:
     """Real CPU SFM adapter; NumPy/OpenCV imports occur only in this module."""
 
     algorithm_id = ALGORITHM_ID
+    adapter_identity = ReconstructionAdapterIdentity(
+        adapter_id=ALGORITHM_ID,
+        name="Calibrated two-view ORB/SfM",
+    )
+    adapter_capabilities = ReconstructionAdapterCapabilities(
+        supports_calibration=True,
+        supports_sparse_geometry=True,
+        supports_dense_geometry=False,
+        supports_depth_maps=False,
+        supports_camera_poses=True,
+        supports_multiple_images=False,
+        geometry_representations=(
+            ReconstructionGeometryRepresentation.SPARSE_POINT_CLOUD,
+            ReconstructionGeometryRepresentation.CAMERA_TRAJECTORY,
+        ),
+    )
+    adapter_input_requirements = ReconstructionAdapterInputRequirements(
+        minimum_images=2,
+        maximum_images=2,
+        requires_calibration=True,
+        supported_image_formats=("rgb8", "mono8"),
+    )
 
     def __init__(
         self,
@@ -535,13 +573,27 @@ class SfmAlgorithm:
         config: SfmConfig | None = None,
     ) -> None:
         numpy_version, opencv_version = require_sfm_dependencies()
+        self._dependency_versions = {
+            "numpy": numpy_version,
+            "opencv-python-headless": opencv_version,
+        }
         self._reader = reader
         self._decoder = decoder
         self._artifact_root = artifact_root
         self.config = config or SfmConfig()
         self.algorithm_version = f"numpy={numpy_version};opencv={opencv_version}"
+        self.adapter_identity = ReconstructionAdapterIdentity(
+            adapter_id=ALGORITHM_ID,
+            name="Calibrated two-view ORB/SfM",
+            version=self.algorithm_version,
+        )
 
-    def run(self, pair: SelectedImagePair) -> ReconstructionRunResult:
+    def execute(self, request: ReconstructionAdapterRequest) -> ReconstructionRunResult:
+        if request.selected_pair is None:
+            raise RuntimeError("ORB/SfM adapter requires a prepared selected image pair")
+        return self.run(request.selected_pair, run_id=request.run_id)
+
+    def run(self, pair: SelectedImagePair, *, run_id: str | None = None) -> ReconstructionRunResult:
         import cv2
         import numpy as np
 
@@ -635,6 +687,57 @@ class SfmAlgorithm:
             frame_id=f"{pair.first.dataset_id}:{pair.first.observation_id}:local_camera",
             origin_observation_id=pair.first.observation_id,
         )
+        import platform
+
+        metadata = ReconstructionMetadata(
+            geometry_representations=(
+                ReconstructionGeometryRepresentation.SPARSE_POINT_CLOUD,
+                ReconstructionGeometryRepresentation.CAMERA_TRAJECTORY,
+            ),
+            scale_status=ScaleStatus.UNKNOWN,
+            algorithm=ReconstructionAlgorithmIdentity(
+                algorithm_name=self.algorithm_id,
+                algorithm_version=self.algorithm_version,
+                effective_config={
+                    "maximum_features": self.config.maximum_features,
+                    "ratio_threshold": self.config.ratio_threshold,
+                    "minimum_geometric_inliers": self.config.minimum_geometric_inliers,
+                    "minimum_inlier_ratio": self.config.minimum_inlier_ratio,
+                    "minimum_triangulated_points": self.config.minimum_triangulated_points,
+                    "minimum_median_parallax_degrees": self.config.minimum_median_parallax_degrees,
+                    "maximum_median_reprojection_error_px": self.config.maximum_median_reprojection_error_px,
+                    "minimum_positive_depth_support_ratio": self.config.minimum_positive_depth_support_ratio,
+                    "minimum_inlier_spatial_bins": self.config.minimum_inlier_spatial_bins,
+                    "minimum_inlier_hull_area_ratio": self.config.minimum_inlier_hull_area_ratio,
+                },
+            ),
+            coordinate=ReconstructionCoordinateSemantics(
+                frame_id=coordinate_frame.frame_id,
+                kind=ReconstructionCoordinateKind.LOCAL_RECONSTRUCTION,
+                pose_direction=ReconstructionPoseDirection.LOCAL_CAMERA_TRANSFORM,
+                unit=ReconstructionCoordinateUnit.RELATIVE_UNKNOWN,
+            ),
+            execution_environment=ReconstructionExecutionEnvironment(
+                runtime_name="cpython",
+                runtime_version=platform.python_version(),
+                backend="cpu",
+                dependency_versions=dict(self._dependency_versions),
+                execution_config={"device": "cpu"},
+            ),
+            adapter_diagnostics={
+                "orb_sfm": {
+                    "effective_feature_count": self.config.maximum_features,
+                    "ratio_threshold": self.config.ratio_threshold,
+                    "quality": {
+                        "first_feature_count": feature_diagnostics.first_feature_count,
+                        "second_feature_count": feature_diagnostics.second_feature_count,
+                        "candidate_match_count": feature_diagnostics.candidate_match_count,
+                        "geometric_inlier_count": geometry.geometric_inlier_count,
+                        "positive_depth_support_ratio": geometry.positive_depth_support_ratio,
+                    },
+                },
+            },
+        )
 
         correspondences: list[FeatureCorrespondence] = []
         correspondence_ids: dict[int, str] = {}
@@ -682,28 +785,37 @@ class SfmAlgorithm:
             )
 
         quality = self._quality(feature_diagnostics, geometry)
-        artifact_metadata = self._write_artifacts(
-            pair=pair,
-            selection=selection,
-            algorithm_id=self.algorithm_id,
-            algorithm_version=self.algorithm_version,
-            coordinate_frame=coordinate_frame,
-            camera_poses=(
-                RelativeCameraPose(
-                    observation_id=pair.first.observation_id,
-                    rotation=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
-                    translation_relative=Vector3(x=0.0, y=0.0, z=0.0),
+        try:
+            artifact_metadata = self._write_artifacts(
+                pair=pair,
+                selection=selection,
+                algorithm_id=self.algorithm_id,
+                algorithm_version=self.algorithm_version,
+                coordinate_frame=coordinate_frame,
+                camera_poses=(
+                    RelativeCameraPose(
+                        observation_id=pair.first.observation_id,
+                        rotation=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+                        translation_relative=Vector3(x=0.0, y=0.0, z=0.0),
+                    ),
+                    RelativeCameraPose(
+                        observation_id=pair.second.observation_id,
+                        rotation=rotation,
+                        translation_relative=Vector3(x=translation[0], y=translation[1], z=translation[2]),
+                    ),
                 ),
-                RelativeCameraPose(
-                    observation_id=pair.second.observation_id,
-                    rotation=rotation,
-                    translation_relative=Vector3(x=translation[0], y=translation[1], z=translation[2]),
-                ),
-            ),
-            points=tuple(points),
-            quality=quality,
-        )
-
+                points=tuple(points),
+                quality=quality,
+                metadata=metadata,
+                run_id=run_id,
+            )
+        except Exception as error:
+            return self._failure(
+                pair,
+                selection,
+                ReconstructionFailureReason.ARTIFACT_CREATION_FAILED,
+                f"Failed to create reconstruction artifacts: {error}",
+            )
         result = ReconstructionRunResult(
             dataset_id=pair.first.dataset_id,
             selection=selection,
@@ -728,6 +840,7 @@ class SfmAlgorithm:
             correspondences=tuple(correspondences),
             points=tuple(points),
             quality=quality,
+            metadata=metadata,
             artifacts=artifact_metadata,
         )
         return result
@@ -745,6 +858,7 @@ class SfmAlgorithm:
             ReconstructionFailureReason.SOURCE_INTEGRITY_FAILURE,
             ReconstructionFailureReason.DECODE_FAILURE,
             ReconstructionFailureReason.INVALID_SOURCE_REFERENCE,
+            ReconstructionFailureReason.ARTIFACT_CREATION_FAILED,
         }
         unavailable_reasons = {
             ReconstructionFailureReason.UNSUPPORTED_IMAGE_FORMAT,
@@ -810,15 +924,13 @@ class SfmAlgorithm:
         camera_poses: tuple[RelativeCameraPose, ...],
         points: tuple[SparseReconstructionPoint, ...],
         quality: ReconstructionQuality,
+        metadata: ReconstructionMetadata,
+        run_id: str | None = None,
     ) -> tuple[ReconstructionArtifactMetadata, ...]:
-        from pathlib import Path
         import hashlib
         import json
 
-        root = Path(self._artifact_root).expanduser().resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        dataset_root = root / pair.first.dataset_id
-        dataset_root.mkdir(parents=True, exist_ok=True)
+        artifact_store = ReconstructionArtifactStore(self._artifact_root)
 
         manifest = {
             "schema_version": "1.0",
@@ -828,6 +940,7 @@ class SfmAlgorithm:
             "coordinate_frame": coordinate_frame.model_dump(mode="json"),
             "camera_poses": [pose.model_dump(mode="json") for pose in camera_poses],
             "quality": quality.model_dump(mode="json"),
+            "reconstruction_metadata": metadata.model_dump(mode="json"),
             "sources": [pair.first.model_dump(mode="json"), pair.second.model_dump(mode="json")],
             "selection": selection.model_dump(mode="json"),
             "calibration_observation_id": pair.calibration_observation_id,
@@ -842,35 +955,30 @@ class SfmAlgorithm:
         ply_bytes = ("\n".join(lines) + "\n").encode("utf-8")
 
         artifacts: list[ReconstructionArtifactMetadata] = []
-        newly_created: list[Path] = []
+        newly_created: list[object] = []
         try:
             for kind, filename, media_type, payload in (
                 (ReconstructionArtifactKind.MANIFEST, "manifest.json", "application/json", manifest_bytes),
                 (ReconstructionArtifactKind.SPARSE_POINT_CLOUD, "point-cloud.ply", "application/ply", ply_bytes),
             ):
-                digest = hashlib.sha256(payload).hexdigest()
-                content_root = dataset_root / digest[:2]
-                content_root.mkdir(parents=True, exist_ok=True)
-                path = content_root / digest
-                if not path.exists():
-                    temporary = path.with_suffix(".tmp")
-                    try:
-                        temporary.write_bytes(payload)
-                        temporary.replace(path)
-                        newly_created.append(path)
-                    except Exception:
-                        temporary.unlink(missing_ok=True)
-                        raise
-                elif hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                    raise RuntimeError("content-addressed reconstruction artifact hash mismatch")
-                artifacts.append(ReconstructionArtifactMetadata(
-                    artifact_id=digest,
-                    kind=kind,
-                    filename=filename,
-                    media_type=media_type,
-                    sha256=digest,
-                    size_bytes=len(payload),
+                artifact = artifact_store.persist(
+                    dataset_id=pair.first.dataset_id,
+                    run_id=run_id,
+                    request=ArtifactWriteRequest(kind, filename, media_type, payload),
+                    source_observation_ids=(pair.first.observation_id, pair.second.observation_id),
+                    coordinate_frame_id=coordinate_frame.frame_id,
+                    scale_status=ScaleStatus.UNKNOWN,
+                    creation_provenance={
+                        "algorithm_id": algorithm_id,
+                        "algorithm_version": algorithm_version,
+                        "serializer": "sfm_manifest_v1" if kind is ReconstructionArtifactKind.MANIFEST else "ascii_ply_1.0",
+                    },
+                )
+                newly_created.append(artifact_store.path_for(
+                    dataset_id=pair.first.dataset_id,
+                    sha256=artifact.sha256,
                 ))
+                artifacts.append(artifact)
         except Exception:
             for path in newly_created:
                 path.unlink(missing_ok=True)

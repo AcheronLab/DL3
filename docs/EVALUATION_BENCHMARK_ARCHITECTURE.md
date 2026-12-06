@@ -1,0 +1,517 @@
+# DRONE LAB 3.0 — Evaluation and Benchmark Architecture
+
+Status: architecture proposal with a dependency-free Phase 3.7B core contract and frame-correspondence implementation. Runtime evaluation orchestration and benchmark persistence remain unimplemented.
+
+## 1. Current implementation inventory
+
+### Implemented
+
+- `RigidTransform` represents homogeneous row-major `T_destination_source` SE(3).
+- `SimilarityTransform` represents positive-scale Sim(3) with metric translation.
+- `CameraPose` represents canonical `T_world_camera`, with source timestamp association and provenance.
+- `DronePose` represents canonical `T_world_body`.
+- `CoordinateFrame` defines `world_enu`, `camera_optical`, and `drone_body_flu`.
+- `ScaleStatus` defines metric, relative, unknown, estimated, and externally calibrated scale states.
+- `TimestampAssociation` preserves source timestamps and an explicit synchronization mapping, with no implicit clock correction.
+- `evaluate_trajectory()` implements paired-frame ATE after explicit SE(3) or Sim(3) fitting.
+- The trajectory evaluator requires at least three paired positions, equal sequence lengths, matching coordinate frames, and a trajectory spanning at least a plane.
+- The trajectory evaluator reports RMSE, mean, median, maximum error, sample count, alignment mode, and fitted alignment in meters.
+- `evaluate_depth()` implements positive finite metric depth differences, relative errors, log RMSE, and delta 1/2/3 thresholds.
+- The depth evaluator rejects mismatched arrays and all-missing validity; masked invalid samples are ignored only when explicitly masked.
+- Dataset catalog, observation IDs, payload hashes, frame IDs, timestamps, calibration, reconstruction runs, and reconstruction artifacts have persistent contracts.
+- Reconstruction run and artifact metadata contain source observation IDs, run/dataset identity, scale and coordinate declarations, algorithm identity, and optional execution provenance.
+- Dataset quality reports implement integrity, calibration, timestamp, synchronization, and pose-scale readiness checks. They are quality/preflight reports, not scientific reconstruction evaluation.
+
+### Declared or partial
+
+- Point-cloud and reconstruction completeness contracts are not implemented as evaluation APIs.
+- Reprojection error exists only as a reconstruction quality diagnostic.
+- Runtime/resource consumption is recorded in design conventions but not standardized as evaluation metrics.
+- `CameraPose` has no persisted trajectory collection or frame-correspondence contract.
+- Reconstruction `RelativeCameraPose` is a local, unknown-relative representation, not a canonical world metric pose.
+- Artifact metadata identifies coordinate and scale when supplied, but does not establish ground-truth availability or metric validity.
+
+### Missing
+
+- RPE or relative-pose metric implementation.
+- Ground-truth discovery and frame-ID association layer.
+- Evaluation request, run, report, or result persistence.
+- Evaluation API or frontend workflow.
+- Benchmark experiment/result persistence.
+- Dataset-version and reconstruction-run reference linking for evaluation.
+- Point-cloud Chamfer, Hausdorff, completeness, precision/recall, or coverage metrics.
+- Dense depth per-frame result contracts beyond basic array statistics.
+- Runtime/resource and repeat aggregation contracts.
+- Multi-algorithm benchmark aggregation and exportable reports.
+
+A reconstruction run or quality report is not an evaluation result.
+
+## 2.3 Phase 3.7D implemented orchestration and persistence
+
+`EvaluationOrchestrationService` resolves prediction and ground-truth pose samples through injected resolvers, validates scientific identities, generates frame correspondence once, executes independent metrics, and creates a typed `EvaluationReport`. It has no FastAPI, NumPy, OpenCV, PyTorch, dataset, or reconstruction dependency.
+
+`EvaluationReport` retains evaluation ID, creation timestamp, request references, validation/correspondence coverage, metric aggregate results, provenance, and structured warnings. Dataset schema/import identity is included only when resolvers provide it; missing provenance is explicit rather than fabricated.
+
+`ApplicationResultStore` persists reports in an additive schema-v4 `evaluation_runs` table. Reports are stored once by evaluation ID, ordered by created timestamp, retrievable individually or by dataset, and terminal records cannot be replaced. Reconstruction tables and legacy reconstruction JSON remain unchanged.
+
+RPE interval semantics are now explicit: a candidate is a pair of consecutive entries in the canonical prediction-frame correspondence sequence. Numeric-looking frame IDs are not parsed or used for adjacency. A pair is valid only when the two source frames are adjacent in both the prediction and ground-truth original frame-ID lists. Missing frames, unmatched frames, duplicate IDs, or differing source positions invalidate that interval instead of allowing a bridge across a gap. Irregular IDs and reversed ground-truth storage order remain representable; timestamps are never used. Prediction correspondence order defines pair direction. Ground-truth indices are used only for adjacency validation and never reverse the pair. Duplicate frame IDs are excluded, and missing intermediate frames prevent a pair from bridging the gap.
+
+## 2.2 Phase 3.7C implemented metric engine
+
+A dependency-free metric engine is implemented:
+
+- `MetricCapability` declares identifier, name, version, coordinate/scale requirements, alignment support, and minimum samples.
+- `MetricResult` distinguishes success, partial success, invalid input, insufficient data, failure, and unsupported metric status.
+- Numeric values are prohibited for unavailable/invalid statuses.
+- `MetricEngine` resolves requested metric IDs in deterministic order and isolates one metric exception from other metrics.
+- `ATEMetric` wraps the existing `evaluate_trajectory()` function and does not duplicate its fit mathematics.
+- `RPEMetric` computes paired relative-pose translation and rotation errors using only Python math and existing rigid-transform data.
+
+Existing ATE regressions remain unchanged. ATE SE(3) alignment is limited to metric or explicitly calibrated/estimated metric scale; similarity alignment is the only ATE mode that can report a scale-adjusted result for unknown/relative input with an explicit result label. The existing ATE implementation still requires at least three plane-spanning paired positions.
+
+RPE convention: for camera-to-world poses, each interval uses $T_i^{-1}T_j$. For world-to-camera poses, it uses $T_jT_i^{-1}$. The error relative transform is $T_{GT,i:j}^{-1}T_{Pred,i:j}$. Translation error is the Euclidean norm of the error transform translation in meters. Rotation error is the principal angle of the error rotation in degrees. This convention is documented but is not claimed compatible with an external implementation until independently verified.
+
+RPE frame intervals are currently only `consecutive_correspondences`: intervals pair consecutive entries in the deterministic sorted intersection of stable frame-ID correspondence. Irregular frame IDs do not use array-position matching, timestamps, interpolation, or time-distance intervals. Two matched poses are required. Missing and duplicate correspondence data is rejected. Unknown-relative and relative RPE is rejected because direct meter/degree relative errors require metric or externally calibrated scale. Alignment is none for RPE.
+
+Future depth, point-cloud, coverage, and external RPE conventions remain unimplemented. Evaluation persistence, API, frontend, and benchmark execution remain outside this phase.
+
+## 2.1 Phase 3.7B implemented contracts and correspondence
+
+The following contracts are implemented independently of reconstruction adapters:
+
+- `EvaluationRequest`, `EvaluationConfiguration`, `GroundTruthReference`, and `PredictionReference` identify datasets, reconstruction runs, frame lists, coordinate frames, pose direction, translation unit, scale status, and optional source artifacts/timestamps.
+- `EvaluationPoseSample` reuses `RigidTransform` and adds stable frame ID, pose direction, coordinate frame, unit, scale, and optional timestamp association.
+- `FrameCorrespondence` preserves frame ID and original prediction/ground-truth indices.
+- `FrameCorrespondenceReport` contains sorted accepted correspondences plus duplicates, missing/unmatched prediction and ground-truth frame lists.
+- `EvaluationInputValidationReport` distinguishes invalid requests, coordinate mismatches, insufficient coverage, invalid prediction data, and invalid ground-truth data.
+
+`correspond_frames()` performs exact stable frame-ID matching only. It never matches by array position or timestamp, never silently reorders source data, preserves original source indices, rejects duplicate IDs from accepted correspondence, and returns deterministic sorted output. Timestamp matching remains deferred.
+
+`validate_evaluation_inputs()` validates reference identity, exact frame coverage when requested, minimum correspondence count, coordinate frame, pose direction, translation unit, scale status, pose frame direction, and finite/right-handed rigid pose matrices. It never inverts, converts, interpolates, or infers data.
+
+## 2. Proposed evaluation architecture
+
+Evaluation should be decomposed into explicit responsibilities:
+
+```text
+EvaluationConfiguration
+  -> GroundTruthDiscovery
+  -> PredictionReferenceResolution
+  -> FrameCorrespondence
+  -> CoordinateAndScaleValidation
+  -> OptionalAlignment
+  -> MetricExecution
+  -> PerFrameAndAggregateResults
+  -> EvaluationArtifactPersistence
+  -> EvaluationReport/Visualization
+```
+
+### 2.1 Evaluation request and configuration
+
+An evaluation request should reference immutable source IDs rather than copy dataset payloads or reconstruction points:
+
+- dataset ID and dataset schema/import identity;
+- reconstruction run ID;
+- ground-truth reference or explicit availability state;
+- selected metric IDs and versions;
+- correspondence policy;
+- alignment policy;
+- scale policy;
+- frame/coordinate policy;
+- timestamp policy;
+- aggregation policy;
+- artifact/output format requests;
+- evaluation protocol/configuration hash.
+
+The request must distinguish a metric that was not run from a metric that ran and produced an unavailable or invalid result.
+
+### 2.2 Ground-truth discovery and selection
+
+Ground-truth discovery should inspect dataset contracts and provenance. It must report at least:
+
+- available;
+- missing;
+- partial;
+- invalid;
+- duplicate frame ambiguity;
+- unsupported coordinate/scale declaration;
+- incompatible clock/timeline;
+- metric unavailable.
+
+Discovery must not create synthetic ground truth or infer a metric scale.
+
+### 2.3 Prediction and ground-truth correspondence
+
+Correspondence should be explicit and immutable:
+
+- stable frame-ID association is preferred;
+- timestamp association is allowed only through declared synchronization;
+- no implicit nearest-neighbor timestamp matching;
+- no inferred frame reordering;
+- no silent removal of unmatched frames;
+- duplicates are ambiguous and invalidate the association unless a deterministic duplicate policy is declared and validated;
+- ordered arrays must be filtered together;
+- partial overlap must be reported with overlap ID/count and excluded-ID lists.
+
+A future correspondence contract should record exact matched frame pairs and explicit unmatched/missing lists.
+
+### 2.4 Coordinate-frame and scale validation
+
+The evaluator must validate:
+
+- transform direction;
+- source and destination frames;
+- coordinate identities;
+- units;
+- scale status;
+- whether a metric is rigid or similarity-compatible;
+- whether points, poses, and ground truth are in comparable representations.
+
+The system must not invert `T_world_camera` and `T_camera_world` implicitly. It must not reinterpret `T_local_camera` as metric world pose.
+
+### 2.5 Optional alignment
+
+Alignment is an explicit evaluation procedure, not an implicit preprocessing side effect:
+
+- SE(3): rotation and translation only;
+- Sim(3): positive uniform scale, rotation, and translation;
+- no alignment: metric computed directly only when poses are already compatible;
+- align algorithm and all associated frame transforms consistently;
+- preserve raw predictions and ground truth;
+- persist alignment transform and provenance separately;
+- declare whether alignment was on positions, camera centers, or pose relative transforms.
+
+No current contract should be silently changed to a canonical frame; adapters must explicitly produce or reference a declared conversion.
+
+### 2.6 Metric execution
+
+A metric implementation should expose declaration and execution phases:
+
+- metric ID and version;
+- declared required inputs;
+- required frame/scale/units;
+- alignment compatibility;
+- ground-truth availability requirements;
+- per-frame support;
+- aggregate support;
+- execution and result units;
+- invalid-data behavior;
+- deterministic ordering and resource bounds.
+
+Metrics should consume canonical typed arrays or artifact references. They must not import reconstruction adapters.
+
+### 2.7 Per-frame and aggregate results
+
+Per-frame results should contain stable frame IDs and valid/invalid/available states. Aggregates should contain definition ID, sample count, overlap count, excluded-frame counts, units, aggregation method, and enough provenance to reproduce the result.
+
+An unavailable metric must have an explicit result state and reason, not a fabricated numeric value.
+
+### 2.8 Artifact persistence
+
+Evaluation reports should use the shared artifact store where persisted.
+
+A report artifact should record:
+
+- evaluation run ID;
+- reconstruction run ID;
+- dataset/import identity;
+- metric definition IDs and versions;
+- configuration hash;
+- frame correspondence artifact/reference;
+- alignment artifact/reference;
+- source/artifact digests;
+- creation provenance.
+
+No evaluation artifact should duplicate large reconstruction payloads or immutable dataset payloads.
+
+### 2.9 Provenance and reports
+
+Reports must be reproducible from:
+
+- immutable source IDs and hashes;
+- reconstruction run/result digest;
+- metric/configuration versions;
+- correspondence and alignment records;
+- software and runtime versions;
+- timestamps and clock-domain mappings;
+- artifact digests;
+- invalid/missing/excluded sample counts.
+
+Visualization consumes reports and artifact references. It must not redefine or recalculate scientific values implicitly.
+
+## 3. Scientific data and pose semantics
+
+### 3.1 Existing conventions
+
+DRONE LAB currently has:
+
+- homogeneous `T_destination_source` SE(3) matrices;
+- canonical camera poses `T_world_camera`;
+- a separate local reconstruction convention `T_local_camera`;
+- metric translations in existing world/canonical geometry contracts;
+- unknown-relative translations in ORB/SfM reconstruction poses;
+- camera optical and world ENU coordinate labels;
+- source and aligned timestamps with explicit clock synchronization.
+
+### 3.2 Saru compatibility convention
+
+The requested Saru compatibility reference is:
+
+- canonical `(N,4,4)` homogeneous trajectories;
+- camera-to-world convention (`cam2w`);
+- camera-center translation;
+- float64-capable pose representation;
+- explicit world-to-camera inversion;
+- stable frame-ID correspondence;
+- dataset-specific ground-truth availability;
+- metric and unknown-scale semantics;
+- scientific provenance and immutable source data.
+
+Saru's separate repository is not available in this environment. The conventions above should be treated as compatibility requirements, not as proof of local Saru implementation completeness.
+
+A compatible adapter would normalize externally supplied trajectories into an explicit representation containing:
+
+- direction (`cam2w` or `world2cam`);
+- homogeneous SE(3) or declared invalid/incompatible status;
+- frame IDs;
+- coordinate frame;
+- unit and scale status;
+- source provenance;
+- float64 internal use where precision is required;
+- no implicit inversion or camera-center reinterpretation.
+
+### 3.3 Camera pose direction
+
+Camera-to-world poses transform camera-frame points or camera origins into world coordinates. World-to-camera poses perform the inverse mapping. Their translations differ in meaning:
+
+- in `T_world_camera`, translation is the world position of the camera origin;
+- in `T_camera_world`, translation maps world coordinates into the camera frame and is not the camera center in world coordinates.
+
+Evaluation must require an explicit direction declaration. Inversion is permitted only as a labeled adapter operation, not an implicit property.
+
+### 3.4 Scale semantics
+
+- metric: direct Euclidean values in meters are valid;
+- unknown/relative: scale can be aligned only through an explicitly declared similarity or external scale procedure;
+- estimated: scale estimation is a provenance-bearing operation, not a claim of measurement metricity;
+- externally calibrated: metricity is declared by the supplied scale source and procedure.
+
+For unknown-scale trajectories, absolute metric translation errors are invalid unless an explicit Sim(3) alignment is defined and the metric is declared scale-relative or aligned-error. Direct meter ATE is not valid for an unknown-scale prediction with no scale recovery source.
+
+### 3.5 Invalid cases
+
+Evaluation must fail or mark unavailable for:
+
+- duplicate frame IDs without a valid disambiguation policy;
+- missing ground truth;
+- partial overlap below a metric's minimum support;
+- unknown clock domains or missing explicit synchronization;
+- mixed coordinate frames;
+- mixed pose directions;
+- metric/unknown-scale mismatches;
+- non-finite poses or translations;
+- singular or degenerate alignment;
+- missing calibration for a calibration-dependent metric;
+- missing valid masks or positive depths;
+- missing pose pairs for RPE;
+- duplicated or non-monotonic frame ordering when time/order semantics are required.
+
+## 4. Metric architecture
+
+### 4.1 Initial implemented metric category
+
+The dependency-free implementation already supports:
+
+| Metric | Required inputs | Scale/frame | Ground truth | Alignment | Output/aggregation |
+|---|---|---|---|---|---|
+| ATE | Paired positions or aligned positions | Same frame; metric or similarity-compatible with declared scale policy | 3+ paired positions spanning a plane | SE(3) or Sim(3), or none if explicitly disabled | RMSE/mean/median/max meters; global sequence result |
+| Depth metrics | Positive predicted/reference depths and optional mask | Same metric depth units/scale | Valid positive pixel pairs | None | Mean absolute, RMSE, relative, log RMSE, delta thresholds; global array result |
+
+ATE is position-based. It does not currently establish frame correspondence or pose direction. The future evaluation layer must supply those conditions explicitly.
+
+### 4.2 Deferred metrics
+
+| Metric | Required inputs | Validity conditions | Scope |
+
+| RPE | Paired world/camera poses or relative pose deltas | Explicit pose direction, valid frame pairs, declared delta time/distance, metric scale | Per-frame delta and aggregate sequence |
+| Rotation error | Paired orientations or relative transforms | Matching coordinate-frame convention and explicit transform direction | Per-frame and aggregate |
+| Translation error | Paired camera centers or points | Compatible metric frames/units | Per-frame and aggregate |
+| Scale error | Metric ground truth plus estimated/scaled output | Known metric ground truth and a declared scale recovery/alignment procedure | Global or segment |
+| Point-cloud geometric metrics | Paired coordinate points or artifacts | Same frame/scale/unit and explicitly declared correspondence/alignment | Per-region and global |
+| Reconstruction completeness/coverage | Predicted geometry plus ground-truth coverage domain | Valid observed/GT masks and metric domain | Per-frame/global |
+| Reprojection error | 2D observations, intrinsics, poses, 3D points | Calibration, frame correspondence, same coordinate system | Per-correspondence/per-frame/global |
+| Runtime/resource consumption | Timing and bounded resource samples | Declared hardware/backend/configuration and repeat protocol | Per-run and aggregate |
+
+### 4.3 Invalid-data protocol
+
+Every metric result should contain:
+
+- `available`, `unavailable`, `invalid`, or `not_applicable`;
+- metric definition ID/version;
+- input reference IDs;
+- valid/evaluated sample count;
+- excluded/invalid/missing count;
+- reason code and human-readable detail;
+- units;
+- alignment state;
+- aggregate/per-frame scope.
+
+A numeric 0 or 1 must never represent missing ground truth.
+
+## 5. Benchmark architecture
+
+A benchmark experiment should be an immutable protocol linking but not duplicating:
+
+- benchmark ID and version;
+- dataset references with dataset schema/import identities;
+- reconstruction run references;
+- algorithm/model identity and effective configuration;
+- evaluation protocol and metric definitions;
+- frame/correspondence/alignment policies;
+- repeat/seed/protocol parameters;
+- environment/backend information;
+- evaluation run references;
+- result artifacts;
+- pass/fail/incomplete status.
+
+A benchmark run must reference reconstruction runs and evaluation runs. It must not execute reconstruction merely because an evaluation request exists.
+
+Aggregates should be separated into:
+
+- per-evaluation-run results;
+- per-dataset aggregates;
+- per-algorithm aggregates;
+- cross-dataset aggregate only when identical metric definitions and alignment policies are applicable;
+- failed/incomplete datasets omitted from cross-dataset aggregates with explicit missing counts.
+
+Runtime/resource measurements require repeated runs and environment declarations. Mean, median, percentile, variance, and maximum fields should be named explicitly.
+
+## 6. Data and result contracts
+
+The following concepts are proposed additive contracts:
+
+- `EvaluationRun` — identity, reconstruction/dataset references, status, timestamps, configuration, metric references, and artifacts.
+- `EvaluationConfiguration` — alignment, correspondence, scale, validity, and metric settings.
+- `GroundTruthReference` — immutable dataset ground-truth source and availability/validity status.
+- `PredictionReference` — reconstruction run/artifact/source frame and scale/coordinate declarations.
+- `FrameCorrespondence` — stable matched frame pairs and explicit unmatched/invalid lists.
+- `MetricDefinition` — ID, version, requirements, units, aggregation, and invalid-data policy.
+- `MetricResult` — availability state, valid count, numeric values or unavailable reason, and provenance.
+- `EvaluationReport` — evaluation run, configuration, correspondences, alignments, metric results, and artifact references.
+- `BenchmarkExperiment` — protocol linking datasets, reconstruction runs, evaluation runs, and metric definitions.
+- `BenchmarkResult` — per-run/per-dataset/per-algorithm summaries and incomplete/failure counts.
+
+Reusable existing contracts:
+
+- `DatasetMetadata` and dataset/import identities;
+- `ReconstructionImageSource` and observation/frame IDs;
+- `TimestampAssociation` and clock synchronization;
+- `ReconstructionRunResult`, `ReconstructionMetadata`, and artifact metadata;
+- `RelativeCameraPose`, `CameraPose`, `RigidTransform`, and `SimilarityTransform`;
+- `ScaleStatus`, `CoordinateFrame`, and data provenance;
+- shared reconstruction/artifact storage and run lifecycle.
+
+No proposed contract should copy reconstruction payloads or dataset payload bytes. References and digests should be authoritative.
+
+## 7. Saru compatibility matrix
+
+| Convention | DRONE LAB current capability | Compatibility gap | Required boundary |
+|---|---|---|---|
+| `(N,4,4)` SE(3) trajectories | `RigidTransform` and lists of poses exist; no canonical trajectory collection | Add float64 trajectory adapter/reference contract | External adapter normalizes into explicit homogeneous poses |
+| cam2w | Canonical `T_world_camera` exists | Reconstruction local pose is separate | Preserve direction and invert only explicitly |
+| World-to-camera | Transform inverse is available | Evaluation must declare if input is world2cam | Adapter converts/labeled inversion |
+| Camera-center translation | Canonical world-camera transform supports camera origin semantics | Reconstruction relative translations lack metric unit | Do not apply as camera-center in metric evaluation |
+| Float64 representation | Python float is float64 at runtime; no NumPy contract requirement | Arrays not standardized | Typed adapter boundary may use float64 internally |
+| Stable Frame IDs | Source observation/frame IDs are strict and immutable | No evaluation correspondence contract | Add explicit frame correspondence |
+| Dataset GT availability | Dataset quality and interchange metadata exist | Ground truth is not represented canonically | Add immutable ground-truth reference |
+| Metric/unknown scale | `ScaleStatus` and reconstruction metadata exist | No evaluation scale validation contract | Require explicit alignment/metric policy |
+| Scientific provenance | Provenance, timestamps, artifact digests, run IDs exist | Evaluation report provenance not implemented | Reference existing artifacts and add evaluation-specific provenance |
+
+Saru integration should remain an external compatibility adapter. It should consume/export declared DRONE LAB references and never import DRONE LAB reconstruction internals or vice versa.
+
+## 8. Scientific integrity safeguards
+
+- Never infer camera pose direction or coordinate frame.
+- Never infer timestamps or frame correspondence.
+- Never reorder, interpolate, or duplicate arrays without an explicit policy and audit record.
+- Never compare metric ATE values for unknown-scale predictions with ground truth without a declared scale/alignment procedure.
+- Never represent a failed reconstruction as an available trajectory metric.
+- Never silently drop missing frame overlap.
+- Never report a Rigid/Similarity fit as valid if points are degenerate or underconstrained.
+- Never mix clock domains in frame association.
+- Never replace a missing metric with 0 or omit it without an unavailable/invalid result.
+- Never mutate original payloads or ground truth.
+- Never mix predictions and ground truth in a way that loses source frame IDs or provenance.
+- Preserve raw plus aligned values separately.
+- Require metric definitions and configuration hashes for benchmark comparability.
+
+## 9. Scalability and extensibility
+
+- Iterative or chunked correspondence and metric execution should avoid copying full sequences.
+- Artifact references should resolve streams or bounded arrays rather than embedding large arrays in SQLite/JSON.
+- Dense metrics require spatial masks and valid-pixel maps with explicit dimensions and orientation.
+- Point-cloud metrics should support bounded KD-tree or chunked adapters only when a concrete implementation is approved; no dependency is proposed here.
+- Evaluation should remain CPU-first and dependency-free for the baseline. GPU execution is an adapter capability and never correctness dependence.
+- Metric implementations should be isolated from reconstruction adapters and dataset storage implementations.
+- Future visualization can consume report artifacts but should not execute scientific calculations.
+- Local SQLite/JSON plus content-addressed artifacts remain the appropriate implementation starting point; no distributed system is proposed.
+
+## 10. Implementation phases and dependencies
+
+### Phase 3.7B — Evaluation contracts
+
+Dependencies: 3.6A-C metadata/artifact lifecycle.
+
+- Add `EvaluationConfiguration`, ground-truth/prediction references, frame correspondence, metric availability, and evaluation report concepts.
+- Add strict validation for pose direction, scale, units, and coordinate compatibility.
+- Keep runtime behavior unchanged until contracts are tested.
+
+### Phase 3.7C — Association and alignment
+
+- Add explicit stable frame-ID correspondence and clock validation.
+- Add a pose/trajectory reference adapter from reconstruction output to evaluation input.
+- Add explicit SE(3), Sim(3), and no-alignment procedures.
+- Preserve raw and aligned inputs separately.
+
+### Phase 3.7D — Metric execution
+
+- Standardize ATE and depth wrappers around existing implementations.
+- Add RPE after pose correspondence semantics are proven.
+- Add metric availability and per-frame/aggregate result contracts.
+- Add no runtime benchmark engine in this phase.
+
+### Phase 3.7E — Evaluation persistence and API
+
+- Persist evaluation runs and reports through the local result store/artifact boundary.
+- Add explicit evaluation API routes and frontend status only after contract freeze.
+- Keep reconstruction execution independent from evaluation execution.
+
+### Phase 3.7F — Benchmark aggregation
+
+- Add benchmark experiment/result contracts.
+- Link reconstruction and evaluation run IDs.
+- Add repeated-run statistics and failed/incomplete aggregation.
+- Add exportable report formats only after deterministic contract tests.
+
+### Phase 3.7G — External scientific adapter
+
+- Add one deliberate Saru compatibility adapter only after the separate Saru repository exposes a concrete, auditable interface.
+- No direct repository dependency or implementation copy.
+
+## 11. Open questions and deferred capabilities
+
+- Which dataset interchange fields canonically identify ground-truth poses, depth, and point clouds?
+- Should frame correspondence be represented as observation IDs, timestamp associations, or both?
+- How should duplicate or repeated Frame IDs be represented without ambiguous matching?
+- How should RPE intervals be declared: consecutive frames, fixed time, or fixed distance?
+- When can Sim(3) alignment be considered scientifically valid for a metric dataset?
+- Should ATE be camera-center or pose-translation based for multi-camera rigs?
+- How are pose covariances and uncertainty incorporated?
+- How are large point clouds/dense arrays associated without embedding or copying them?
+- Which runtime/resource fields are comparable across CPU/GPU/backends?
+- Which benchmark aggregate methods are valid across datasets with different overlap sets?
+- The Saru repository was unavailable for this audit, so its exact public interfaces and result formats require a later local review.
+
+## 12. Explicitly out of scope
+
+This phase does not implement evaluation runtime, benchmark persistence, RPE, point-cloud metrics, dense report engines, APIs, frontend workflows, visualizations, Saru adapters, distributed execution, or GPU evaluation.

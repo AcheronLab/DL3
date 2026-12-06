@@ -10,11 +10,16 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from drone3d.contracts.reconstruction import ReconstructionRunResult
+from drone3d.contracts.reconstruction import (
+    ReconstructionRunResult,
+    ReconstructionStatus,
+    validate_reconstruction_transition,
+)
 from drone3d.datasets.media import MediaProcessingResult
 from drone3d.datasets.quality import DatasetQualityReport
+from drone3d.contracts.evaluation import EvaluationReport, EvaluationReportStatus
 
-_STATE_SCHEMA_VERSION = 3
+_STATE_SCHEMA_VERSION = 4
 
 
 class ApplicationStateError(RuntimeError):
@@ -78,6 +83,16 @@ class ApplicationResultStore:
                     "reconstruction_runs",
                     {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
                 )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS evaluation_runs ("
+                    "evaluation_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+                    "created_at TEXT NOT NULL, status TEXT NOT NULL, report_json TEXT NOT NULL)"
+                )
+                self._validate_table(
+                    connection,
+                    "evaluation_runs",
+                    {"evaluation_id", "dataset_id", "created_at", "status", "report_json"},
+                )
                 connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
                 connection.commit()
             elif version == 2:
@@ -91,6 +106,29 @@ class ApplicationResultStore:
                     connection,
                     "reconstruction_runs",
                     {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS evaluation_runs ("
+                    "evaluation_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+                    "created_at TEXT NOT NULL, status TEXT NOT NULL, report_json TEXT NOT NULL)"
+                )
+                self._validate_table(
+                    connection,
+                    "evaluation_runs",
+                    {"evaluation_id", "dataset_id", "created_at", "status", "report_json"},
+                )
+                connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
+                connection.commit()
+            elif version == 3:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS evaluation_runs ("
+                    "evaluation_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+                    "created_at TEXT NOT NULL, status TEXT NOT NULL, report_json TEXT NOT NULL)"
+                )
+                self._validate_table(
+                    connection,
+                    "evaluation_runs",
+                    {"evaluation_id", "dataset_id", "created_at", "status", "report_json"},
                 )
                 connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
                 connection.commit()
@@ -121,6 +159,11 @@ class ApplicationResultStore:
                     "reconstruction_runs",
                     {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
                 )
+                self._validate_table(
+                    connection,
+                    "evaluation_runs",
+                    {"evaluation_id", "dataset_id", "created_at", "status", "report_json"},
+                )
         except sqlite3.Error:
             connection.rollback()
             raise
@@ -145,6 +188,11 @@ class ApplicationResultStore:
             "run_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
             "created_at TEXT NOT NULL, status TEXT NOT NULL, "
             "algorithm_id TEXT NOT NULL, result_json TEXT NOT NULL)"
+        )
+        connection.execute(
+            "CREATE TABLE evaluation_runs ("
+            "evaluation_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, status TEXT NOT NULL, report_json TEXT NOT NULL)"
         )
 
     @staticmethod
@@ -242,6 +290,7 @@ class ApplicationResultStore:
     def record_reconstruction(self, result: ReconstructionRunResult) -> str:
         run_id = uuid4().hex
         created_at = datetime.now(timezone.utc).isoformat()
+        result = result.model_copy(update={"created_at": created_at})
         with self._transaction() as connection:
             connection.execute(
                 "INSERT INTO reconstruction_runs "
@@ -260,6 +309,14 @@ class ApplicationResultStore:
 
     def update_reconstruction(self, run_id: str, result: ReconstructionRunResult) -> None:
         with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT result_json FROM reconstruction_runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise ApplicationStateError("reconstruction run to update was not found")
+            current = ReconstructionRunResult.model_validate_json(row["result_json"])
+            validate_reconstruction_transition(current.status, result.status)
             cursor = connection.execute(
                 "UPDATE reconstruction_runs SET status=?, algorithm_id=?, result_json=? WHERE run_id=?",
                 (result.status.value, result.algorithm_id, result.model_dump_json(), run_id),
@@ -287,12 +344,13 @@ class ApplicationResultStore:
         ]
 
     def recover_interrupted_reconstruction_runs(self, *, max_age_seconds: int = 900) -> int:
-        """Turn abandoned PENDING rows into explicit failures after a grace period."""
+        """Turn abandoned PENDING/RUNNING rows into explicit failures after a grace period."""
         cutoff = datetime.now(timezone.utc).timestamp() - max_age_seconds
         recovered = 0
         with self._transaction() as connection:
             rows = connection.execute(
-                "SELECT run_id, created_at, result_json FROM reconstruction_runs WHERE status='pending'"
+                "SELECT run_id, created_at, result_json FROM reconstruction_runs "
+                "WHERE status IN ('pending', 'running')"
             ).fetchall()
             for row in rows:
                 try:
@@ -303,17 +361,73 @@ class ApplicationResultStore:
                     continue
                 result = json.loads(row["result_json"])
                 result["status"] = "failed"
+                result["completed_at"] = datetime.now(timezone.utc).isoformat()
                 result["issues"] = [{
                     "reason": "interrupted_run",
                     "message": "Reconstruction run was interrupted before a terminal result was saved.",
                     "observation_id": None,
                 }]
                 connection.execute(
-                    "UPDATE reconstruction_runs SET status='failed', result_json=? WHERE run_id=? AND status='pending'",
+                    "UPDATE reconstruction_runs SET status='failed', result_json=? "
+                    "WHERE run_id=? AND status IN ('pending', 'running')",
                     (json.dumps(result, sort_keys=True, separators=(",", ":")), row["run_id"]),
                 )
                 recovered += 1
         return recovered
+
+    def record_evaluation(self, report: EvaluationReport) -> str:
+        with self._transaction() as connection:
+            try:
+                connection.execute(
+                    "INSERT INTO evaluation_runs "
+                    "(evaluation_id, dataset_id, created_at, status, report_json) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        report.evaluation_id,
+                        report.request.dataset_id,
+                        report.created_at,
+                        report.status.value,
+                        report.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ApplicationStateError("evaluation record already exists") from error
+        return report.evaluation_id
+
+    def get_evaluation(self, evaluation_id: str) -> dict[str, object] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT evaluation_id, dataset_id, created_at, status, report_json "
+                "FROM evaluation_runs WHERE evaluation_id=?",
+                (evaluation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "evaluation_id": row["evaluation_id"],
+            "dataset_id": row["dataset_id"],
+            "created_at": row["created_at"],
+            "status": row["status"],
+            "report": json.loads(row["report_json"]),
+        }
+
+    def list_evaluations_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT evaluation_id, dataset_id, created_at, status, report_json "
+                "FROM evaluation_runs WHERE dataset_id=? ORDER BY created_at, evaluation_id",
+                (dataset_id,),
+            ).fetchall()
+        return [
+            {
+                "evaluation_id": row["evaluation_id"],
+                "dataset_id": row["dataset_id"],
+                "created_at": row["created_at"],
+                "status": row["status"],
+                "report": json.loads(row["report_json"]),
+            }
+            for row in rows
+        ]
 
     def list_quality_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
         with self._connection() as connection:

@@ -68,6 +68,103 @@ are persisted before execution and terminal statuses replace them after success,
 failure, or quality rejection. The browser suite exercises an actual synthetic
 640x480 SfM run without mocking the algorithm.
 
+## Phase 3.7D evaluation orchestration and persistence
+
+Phase 3.7D adds an application-independent evaluation orchestration service and
+SQLite evaluation history. Reports preserve validation, correspondence,
+metric results, provenance, warnings, and status. State schema 4 adds only an
+`evaluation_runs` table; reconstruction history remains compatible. RPE pairs
+consecutive canonical correspondence entries only when both original frame-ID
+lists are adjacent, preventing unmatched gaps from being bridged. No API, UI,
+or benchmark engine was added.
+
+## Phase 3.7C model-independent metric engine
+
+The trajectory metric engine now wraps existing ATE and adds RPE with typed
+capabilities, configurations, results, and independent failure handling.
+Unknown-relative ATE/RPE configurations are rejected when metric scale is
+required. RPE currently supports only consecutive stable-ID correspondences;
+timestamp and fixed-distance intervals remain deferred.
+
+## Phase 3.7B evaluation core contracts
+
+Phase 3.7B adds typed evaluation requests/references, frame correspondence
+reports, pose samples, and structured scientific input validation. Correspondence
+is deterministic and frame-ID-only with original source indices preserved.
+Existing ATE/depth calculations and reconstruction contracts remain unchanged.
+Evaluation persistence, APIs, timestamp matching, RPE, and benchmarks remain
+deferred.
+
+## Phase 3.7A evaluation and benchmark architecture
+
+The evaluation and benchmark architecture is documented in
+[EVALUATION_BENCHMARK_ARCHITECTURE.md](EVALUATION_BENCHMARK_ARCHITECTURE.md).
+It inventories existing ATE/depth implementation, defines model-independent
+evaluation and benchmark boundaries, and distinguishes them from reconstruction
+execution and quality reports. This phase changed no runtime contracts or
+behavior. Saru integration remains external and deferred; the separate Saru
+workspace was unavailable for repository-specific interface inspection.
+
+## Phase 3.6D model-independent execution lifecycle
+
+Shared `ReconstructionExecutionService` orchestration now owns PENDING/RUNNING,
+terminal timestamps, adapter execution, terminal persistence, and compensation
+cleanup. SQLite rejects terminal-state overwrites and recovers stale PENDING or
+RUNNING rows after 15 minutes. Cancellation is deferred because synchronous
+local execution has no safe cancellation mechanism. Existing API routes and
+ORB/SfM numerical behavior remain unchanged.
+
+## Phase 3.6C model-independent artifact storage
+
+A dependency-free `ReconstructionArtifactStore` now owns serialized-payload
+content addressing, integrity verification, retrieval, run/dataset/source
+metadata, and safe unreferenced cleanup. ORB/SfM remains responsible only for
+serializing PLY and manifest bytes and delegates persistence to the shared
+store. Legacy artifact records deserialize with optional provenance fields as
+unknown/empty. No future dense/depth/mesh serializer is implemented.
+
+## Phase 3.6B model-independent adapter interface
+
+The reconstruction service now resolves adapters through an explicit adapter ID,
+validates adapter input requirements, and executes a typed `execute(request)`
+interface. The existing ORB/SfM implementation implements the interface while
+retaining `run(pair)` compatibility and unchanged geometry/artifact behavior.
+Unknown adapters fail explicitly. Shared orchestration does not import
+NumPy/OpenCV and performs no ORB/SfM-specific quality thresholds.
+
+## Phase 3.6A canonical reconstruction metadata
+
+Phase 3.6A implements the first additive canonical contract layer. It adds
+geometry representations, scale status, algorithm/model identity, effective
+configuration, execution environment, coordinate semantics, and optional
+provenance to reconstruction run results. Existing 1.0 success validation and
+ORB/SfM payload behavior remain unchanged; legacy runs remain readable with
+`metadata=None`. No plugin framework or additional algorithm was added.
+
+## Phase 3.6 model-independent architecture
+
+The model-independent reconstruction architecture decision is documented in
+[RECONSTRUCTION_ARCHITECTURE.md](RECONSTRUCTION_ARCHITECTURE.md). It identifies
+concrete two-view/SfM/OpenCV coupling, proposes a canonical adapter boundary,
+separates quality and artifact responsibilities, and defines future evaluation
+availability semantics. This phase changed no runtime contracts or algorithms.
+
+## Phase 3.5 integration verification
+
+The complete geometric diagnostic path is implemented and verified: SfM
+geometry computation, reconstruction contracts, SQLite history, API responses,
+manifest/PLY artifacts, and frontend diagnostics. The quality gates reject false
+pose and spatially concentrated synthetic scenes while exposing diagnostics for
+both success and rejection. Artifact creation and persistence failures now have
+explicit terminal reasons, and PENDING recovery remains the existing 15-minute
+age-based limitation rather than a crash-recovery guarantee.
+
+The repository is compatible with future scientific evaluation through stable
+frame IDs, source payload hashes, explicit local optical-camera frames,
+unknown-relative translation scale, algorithm versions, quality diagnostics, and
+artifact provenance. No direct Saru integration or model-specific evaluation
+surface was introduced.
+
 ## Phase 3.3 implementation
 
 The approved `numpy==2.2.6` and `opencv-python-headless==4.12.0.88` packages

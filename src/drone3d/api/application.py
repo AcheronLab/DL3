@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from itertools import islice
 import os
 from pathlib import Path, PurePosixPath
@@ -57,6 +58,7 @@ MAX_OBSERVATIONS_PER_PAGE = 500
 
 class ReconstructionInputRequest(ContractModel):
     dataset_id: str = Field(min_length=1)
+    adapter_id: str | None = None
     image_observation_ids: list[str]
     calibration_observation_id: str | None = None
 
@@ -445,29 +447,15 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
         if selection.dataset_id != dataset_id:
             raise HTTPException(422, "selection dataset_id must match the route dataset_id")
         _, run_store = stores()
-        from drone3d.contracts.reconstruction import ReconstructionRunResult, ReconstructionStatus, ReconstructionIssue, ReconstructionFailureReason
-        pending = ReconstructionRunResult(
-            dataset_id=dataset_id,
-            selection=selection,
-            status=ReconstructionStatus.PENDING,
-            algorithm_id="two_view_orb_sfm",
-        )
-        run_id = run_store.record_reconstruction(pending)
-        try:
-            _preflight, result = ReconstructionService(
-                reader,
-                decoder=PillowImageDecoder(),
-                artifact_root=app.state.storage_root / "reconstruction-artifacts",
-            ).run(selection)
-        except Exception as exc:
-            result = ReconstructionRunResult(
-                dataset_id=dataset_id,
-                selection=selection,
-                status=ReconstructionStatus.FAILED,
-                algorithm_id="two_view_orb_sfm",
-                issues=(ReconstructionIssue(reason=ReconstructionFailureReason.POSE_RECOVERY_FAILED, message=str(exc)),),
-            )
-        run_store.update_reconstruction(run_id, result)
+        from drone3d.datasets.reconstruction import ReconstructionExecutionService
+
+        run_id, result = ReconstructionExecutionService(
+            reader,
+            run_store,
+            decoder=PillowImageDecoder(),
+            adapter_id=selection_request.adapter_id,
+            artifact_root=app.state.storage_root / "reconstruction-artifacts",
+        ).execute(selection)
         return {"run_id": run_id, "result": result.model_dump(mode="json")}
 
     @app.get("/api/datasets/{dataset_id}/reconstruction/runs/{run_id}/artifacts/{artifact_sha256}")
@@ -504,17 +492,25 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
         if artifact is None:
             raise HTTPException(404, "reconstruction artifact not found")
 
-        root = (app.state.storage_root / "reconstruction-artifacts" / dataset_id / artifact_sha256[:2]).resolve()
-        artifact_store_root = (app.state.storage_root / "reconstruction-artifacts").resolve()
-        if not root.is_relative_to(artifact_store_root):
-            raise HTTPException(422, "artifact path escapes the application artifact store")
-        path = root / artifact_sha256
-        if path.is_symlink() or not path.is_file():
-            raise HTTPException(404, "reconstruction artifact payload is missing")
-        payload = path.read_bytes()
-        digest = __import__("hashlib").sha256(payload).hexdigest()
-        if digest != artifact_sha256 or len(payload) != artifact.get("size_bytes"):
-            raise HTTPException(409, "reconstruction artifact failed integrity verification")
+        from drone3d.datasets.artifacts import ReconstructionArtifactStore
+
+        artifact_store = ReconstructionArtifactStore(
+            app.state.storage_root / "reconstruction-artifacts"
+        )
+        try:
+            payload = artifact_store.retrieve(
+                dataset_id=dataset_id,
+                sha256=artifact_sha256,
+                expected_size_bytes=artifact.get("size_bytes"),
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "reconstruction artifact payload is missing") from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if len(payload) != artifact.get("size_bytes"):
+            raise HTTPException(409, "reconstruction artifact failed size verification")
         return Response(
             content=payload,
             media_type=artifact["media_type"],

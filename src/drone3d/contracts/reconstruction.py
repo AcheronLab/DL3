@@ -9,17 +9,53 @@ from pydantic import Field, field_validator, model_validator
 from .base import ContractModel
 from .calibration import CameraCalibration, DistortionModel
 from .geometry import Matrix3x3, Vector3
+from .primitives import ScaleStatus
 from .image import ImageFrameMetadata, PixelFormat
 
 
 class ReconstructionStatus(str, Enum):
     PENDING = "pending"
+    RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     INSUFFICIENT_DATA = "insufficient_data"
     NOT_AVAILABLE = "not_available"
     NOT_IMPLEMENTED = "not_implemented"
     QUALITY_REJECTED = "quality_rejected"
+    CANCELLED = "cancelled"
+
+
+TERMINAL_RECONSTRUCTION_STATUSES = frozenset({
+    ReconstructionStatus.SUCCEEDED,
+    ReconstructionStatus.FAILED,
+    ReconstructionStatus.INSUFFICIENT_DATA,
+    ReconstructionStatus.NOT_AVAILABLE,
+    ReconstructionStatus.NOT_IMPLEMENTED,
+    ReconstructionStatus.QUALITY_REJECTED,
+    ReconstructionStatus.CANCELLED,
+})
+
+
+def validate_reconstruction_transition(
+    current: ReconstructionStatus,
+    requested: ReconstructionStatus,
+) -> None:
+    allowed = {
+        ReconstructionStatus.PENDING: {
+            ReconstructionStatus.RUNNING,
+            ReconstructionStatus.FAILED,
+            ReconstructionStatus.CANCELLED,
+        },
+        ReconstructionStatus.RUNNING: TERMINAL_RECONSTRUCTION_STATUSES,
+    }
+    if current in TERMINAL_RECONSTRUCTION_STATUSES:
+        raise ValueError(
+            f"terminal reconstruction state {current.value} cannot transition to {requested.value}"
+        )
+    if requested not in allowed.get(current, set()):
+        raise ValueError(
+            f"invalid reconstruction state transition: {current.value} -> {requested.value}"
+        )
 
 
 class ReconstructionPreflightStatus(str, Enum):
@@ -54,6 +90,9 @@ class ReconstructionFailureReason(str, Enum):
     INSUFFICIENT_CHEIRALITY = "insufficient_cheirality"
     TRIANGULATION_FAILED = "triangulation_failed"
     EXCESSIVE_REPROJECTION_ERROR = "excessive_reprojection_error"
+    ARTIFACT_CREATION_FAILED = "artifact_creation_failed"
+    ARTIFACT_PERSISTENCE_FAILED = "artifact_persistence_failed"
+    TERMINAL_STATE_PERSISTENCE_FAILED = "terminal_state_persistence_failed"
 
 
 class ReconstructionInputSelection(ContractModel):
@@ -218,6 +257,111 @@ class SparseReconstructionPoint(ContractModel):
     coordinate_unit: Literal["relative_unknown_scale"] = "relative_unknown_scale"
 
 
+class ReconstructionGeometryRepresentation(str, Enum):
+    SPARSE_POINT_CLOUD = "sparse_point_cloud"
+    DENSE_POINT_CLOUD = "dense_point_cloud"
+    DEPTH_MAP = "depth_map"
+    CAMERA_TRAJECTORY = "camera_trajectory"
+    MIXED = "mixed"
+    OTHER = "other"
+
+
+class ReconstructionCoordinateKind(str, Enum):
+    LOCAL_RECONSTRUCTION = "local_reconstruction"
+    WORLD = "world"
+    CAMERA = "camera"
+
+
+class ReconstructionPoseDirection(str, Enum):
+    CAMERA_TO_WORLD = "camera_to_world"
+    WORLD_TO_CAMERA = "world_to_camera"
+    LOCAL_CAMERA_TRANSFORM = "local_camera_transform"
+
+
+class ReconstructionCoordinateUnit(str, Enum):
+    METER = "meter"
+    RELATIVE_UNKNOWN = "relative_unknown"
+    UNITLESS = "unitless"
+
+
+class ReconstructionCoordinateSemantics(ContractModel):
+    """Canonical frame description; it does not reinterpret existing transforms."""
+
+    frame_id: str = Field(min_length=1)
+    kind: ReconstructionCoordinateKind
+    pose_direction: ReconstructionPoseDirection | None = None
+    unit: ReconstructionCoordinateUnit | None = None
+
+    @model_validator(mode="after")
+    def validate_pose_direction(self) -> "ReconstructionCoordinateSemantics":
+        if self.kind is ReconstructionCoordinateKind.LOCAL_RECONSTRUCTION:
+            if self.pose_direction not in (
+                ReconstructionPoseDirection.LOCAL_CAMERA_TRANSFORM,
+                None,
+            ):
+                raise ValueError("local reconstruction poses require local transform semantics")
+        elif self.kind is ReconstructionCoordinateKind.WORLD:
+            if self.pose_direction not in (
+                ReconstructionPoseDirection.CAMERA_TO_WORLD,
+                ReconstructionPoseDirection.WORLD_TO_CAMERA,
+            ):
+                raise ValueError("world coordinates require an explicit pose direction")
+        elif self.kind is ReconstructionCoordinateKind.CAMERA:
+            if self.pose_direction not in (
+                ReconstructionPoseDirection.CAMERA_TO_WORLD,
+                ReconstructionPoseDirection.WORLD_TO_CAMERA,
+                None,
+            ):
+                raise ValueError("camera coordinates have invalid pose semantics")
+        if self.unit is ReconstructionCoordinateUnit.RELATIVE_UNKNOWN:
+            if self.kind is ReconstructionCoordinateKind.WORLD:
+                raise ValueError("world coordinates cannot use relative_unknown unit")
+        return self
+
+
+class ReconstructionAlgorithmIdentity(ContractModel):
+    algorithm_name: str = Field(min_length=1)
+    algorithm_version: str | None = None
+    model_name: str | None = None
+    model_version: str | None = None
+    checkpoint_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    effective_config: dict[str, object] = Field(default_factory=dict)
+
+
+class ReconstructionExecutionEnvironment(ContractModel):
+    runtime_name: str | None = None
+    runtime_version: str | None = None
+    backend: Literal["cpu", "cuda", "rocm", "other", "unknown"] | None = None
+    dependency_versions: dict[str, str] = Field(default_factory=dict)
+    execution_config: dict[str, object] = Field(default_factory=dict)
+
+
+class ReconstructionProvenance(ContractModel):
+    dataset_schema_version: int | None = Field(default=None, ge=1)
+    dataset_import_id: str | None = Field(default=None, min_length=1)
+
+
+class ReconstructionMetadata(ContractModel):
+    schema_version: Literal["1.0"] = "1.0"
+    geometry_representations: tuple[ReconstructionGeometryRepresentation, ...]
+    scale_status: ScaleStatus
+    algorithm: ReconstructionAlgorithmIdentity
+    coordinate: ReconstructionCoordinateSemantics | None = None
+    execution_environment: ReconstructionExecutionEnvironment | None = None
+    provenance: ReconstructionProvenance | None = None
+    adapter_diagnostics: dict[str, object] = Field(default_factory=dict)
+
+    @field_validator("geometry_representations")
+    @classmethod
+    def require_geometry_representations(
+        cls,
+        value: tuple[ReconstructionGeometryRepresentation, ...],
+    ) -> tuple[ReconstructionGeometryRepresentation, ...]:
+        if not value:
+            raise ValueError("reconstruction metadata requires at least one geometry representation")
+        return value
+
+
 class ReconstructionQuality(ContractModel):
     first_feature_count: int = Field(ge=0)
     second_feature_count: int = Field(ge=0)
@@ -264,7 +408,14 @@ class ReconstructionQuality(ContractModel):
 
 class ReconstructionArtifactKind(str, Enum):
     SPARSE_POINT_CLOUD = "sparse_point_cloud"
+    DENSE_POINT_CLOUD = "dense_point_cloud"
+    DEPTH_MAP = "depth_map"
+    CAMERA_TRAJECTORY = "camera_trajectory"
+    POSE_GRAPH = "pose_graph"
+    CONFIDENCE_MAP = "confidence_map"
+    MESH = "mesh"
     MANIFEST = "manifest"
+    OTHER = "other"
 
 
 class ReconstructionArtifactMetadata(ContractModel):
@@ -274,6 +425,13 @@ class ReconstructionArtifactMetadata(ContractModel):
     media_type: str = Field(min_length=1)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     size_bytes: int = Field(ge=0)
+    storage_reference: str | None = None
+    run_id: str | None = None
+    dataset_id: str | None = None
+    source_observation_ids: tuple[str, ...] = ()
+    coordinate_frame_id: str | None = None
+    scale_status: ScaleStatus | None = None
+    creation_provenance: dict[str, object] = Field(default_factory=dict)
 
 
 class ReconstructionIssue(ContractModel):
@@ -315,13 +473,29 @@ class ReconstructionRunResult(ContractModel):
     correspondences: tuple[FeatureCorrespondence, ...] = ()
     points: tuple[SparseReconstructionPoint, ...] = ()
     quality: ReconstructionQuality | None = None
+    metadata: ReconstructionMetadata | None = None
     artifacts: tuple[ReconstructionArtifactMetadata, ...] = ()
     issues: tuple[ReconstructionIssue, ...] = ()
+    created_at: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+    effective_config: dict[str, object] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_result_state(self) -> "ReconstructionRunResult":
         if self.selection.dataset_id != self.dataset_id:
             raise ValueError("run dataset_id must match its input selection")
+        if self.metadata is not None:
+            if self.metadata.scale_status is ScaleStatus.METRIC:
+                if any(pose.translation_scale == "unknown_relative" for pose in self.camera_poses):
+                    raise ValueError("metric reconstruction metadata cannot contain unknown-relative camera poses")
+                if any(point.coordinate_unit == "relative_unknown_scale" for point in self.points):
+                    raise ValueError("metric reconstruction metadata cannot contain relative-unknown points")
+                if (
+                    self.metadata.coordinate is not None
+                    and self.metadata.coordinate.unit is ReconstructionCoordinateUnit.RELATIVE_UNKNOWN
+                ):
+                    raise ValueError("metric reconstruction metadata cannot use relative_unknown coordinate units")
         if self.status is ReconstructionStatus.SUCCEEDED:
             if (
                 self.selected_pair is None
@@ -357,6 +531,19 @@ class ReconstructionRunResult(ContractModel):
             raise ValueError("non-successful terminal runs require actionable issues")
         if self.selected_pair is not None and self.selected_pair.first.dataset_id != self.dataset_id:
             raise ValueError("selected image pair belongs to a different dataset")
+        if self.status is ReconstructionStatus.RUNNING and self.completed_at is not None:
+            raise ValueError("running reconstruction cannot have a completion timestamp")
+        if self.status in {
+            ReconstructionStatus.SUCCEEDED,
+            ReconstructionStatus.FAILED,
+            ReconstructionStatus.INSUFFICIENT_DATA,
+            ReconstructionStatus.NOT_AVAILABLE,
+            ReconstructionStatus.NOT_IMPLEMENTED,
+            ReconstructionStatus.QUALITY_REJECTED,
+            ReconstructionStatus.CANCELLED,
+        } and self.completed_at is None and self.started_at is not None:
+            # Legacy terminal rows are allowed to omit timestamps.
+            pass
         if any(source.dataset_id != self.dataset_id for source in self.sources):
             raise ValueError("run sources must belong to the run dataset")
         return self

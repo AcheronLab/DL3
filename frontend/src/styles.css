@@ -228,6 +228,8 @@ h1, h2, h3, p { margin-top: 0; }
 .status-warning, .status-not-evaluated, .status-source-verified { border-color: #6a5631; background: #2a2418; color: #e5c27b; }
 .status-fail, .status-failed { border-color: #6e4148; background: #2e1d24; color: #eda0a0; }
 .status-quality-rejected { border-color: #8a4c55; background: #321e26; color: #f0aaaa; }
+.status-pending, .status-running { border-color: #52717a; background: #1b2a30; color: #9fd0db; }
+.status-cancelled { border-color: #68686f; background: #242429; color: #c1c1c8; }
 .check-list h3 { display: flex; justify-content: space-between; color: #aebdce; }
 .check-list h3 span { color: #718198; font: 10px 'DM Mono', monospace; }
 .check-row { display: grid; grid-template-columns: 104px minmax(0, 1fr) auto; align-items: start; gap: 11px; padding: 12px 0; border-top: 1px solid #253347; }

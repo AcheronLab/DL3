@@ -141,10 +141,20 @@ git diff --check
 ```
 
 The frontend has a production TypeScript/Vite build check and a Playwright
-Chromium end-to-end suite. Python API integration tests also exercise
-create/import/inspect/quality/decode/result-reopen workflows offline.
+Chromium end-to-end suite. Python API integration tests exercise
+create/import/inspect/quality/decode/result-reopen workflows offline, including
+synthetic reconstruction success, quality rejection, diagnostics persistence,
+and artifact downloads. Browser/API evidence is synthetic-only and not a
+real-world reconstruction validation claim.
 Verification runs and known limitations are recorded in
-[docs/TEST_HISTORY.md](docs/TEST_HISTORY.md).
+[docs/TEST_HISTORY.md](docs/TEST_HISTORY.md). Reconstruction API results now
+include optional canonical geometry, scale, algorithm, coordinate, environment,
+and provenance metadata while remaining backward compatible. Reconstruction artifacts
+also carry optional storage, run, dataset, observation, frame, scale, and creation provenance. Reconstruction
+requests may omit `adapter_id` to use the existing ORB/SfM adapter or specify
+an unavailable adapter ID to receive an explicit failure. The model-independent
+adapter, canonical result, provenance, and evaluation boundaries are in
+[docs/RECONSTRUCTION_ARCHITECTURE.md](docs/RECONSTRUCTION_ARCHITECTURE.md).
 
 ## Architecture and roadmap
 

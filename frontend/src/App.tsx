@@ -883,7 +883,11 @@ export default function App() {
                       <span className="reconstruction-summary">
                         {run.result.status === 'succeeded'
                           ? `${run.result.points.length} accepted points · ${run.result.artifacts.length} saved artifacts`
-                          : 'No accepted reconstruction or downloadable artifacts'}
+                          : run.result.status === 'running'
+                            ? 'Reconstruction is running'
+                            : run.result.status === 'pending'
+                              ? 'Reconstruction is pending'
+                              : 'No accepted reconstruction or downloadable artifacts'}
                       </span>
                       {run.result.status === 'succeeded' && run.result.artifacts.map((artifact) => (
                         <a
