@@ -156,6 +156,14 @@ an unavailable adapter ID to receive an explicit failure. The model-independent
 adapter, canonical result, provenance, and evaluation boundaries are in
 [docs/RECONSTRUCTION_ARCHITECTURE.md](docs/RECONSTRUCTION_ARCHITECTURE.md).
 
+Phases 3.8A and 3.8B add model-independent benchmark contracts, a persistent
+versioned definition registry, and deterministic experiment planning with
+dataset/adapter/metric capability validation. Plans pin definition digests and
+reference existing reconstruction and evaluation records; they do not execute
+trials, evaluate metrics, aggregate statistics, or add API/frontend workflows. See
+[docs/EVALUATION_BENCHMARK_ARCHITECTURE.md](docs/EVALUATION_BENCHMARK_ARCHITECTURE.md)
+for the audited domain model and deferred decisions.
+
 ## Architecture and roadmap
 
 See [Phase 0 decisions](docs/DRONE_LAB_3_0_PHASE0_DECISION.md),

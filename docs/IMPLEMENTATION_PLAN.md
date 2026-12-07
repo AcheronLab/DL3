@@ -68,6 +68,32 @@ are persisted before execution and terminal statuses replace them after success,
 failure, or quality rejection. The browser suite exercises an actual synthetic
 640x480 SfM run without mocking the algorithm.
 
+## Phase 3.8B benchmark registry and experiment planning
+
+Phase 3.8B advances application state from schema 4 to 5 with immutable
+benchmark-definition and experiment-plan tables. Registry writes canonicalize
+and hash definitions; retrieval verifies canonical payload bytes, identity, and
+digest. Exact definition references are required for persisted plans.
+`BenchmarkExperimentPlanner` resolves dataset import revisions, adapter
+identity/capability/input metadata, and existing metric capabilities without
+executing adapters or metrics. It validates typed overrides, requirements,
+provenance, and acceptance criteria, then produces deterministic plans with
+VALID, VALID_WITH_WARNINGS, INVALID, or NOT_SUPPORTED status. Execution,
+evaluation, statistical aggregation, and benchmark APIs remain deferred.
+
+## Phase 3.8A model-independent benchmark architecture and contracts
+
+Phase 3.8A adds strict benchmark definition, experiment, variant, trial, and
+result contracts in `drone3d.contracts.benchmark`. Definitions are frozen and
+referenced by semantic version and canonical SHA-256. Experiments enumerate
+dataset/model configurations explicitly, and trials/results reference existing
+reconstruction and evaluation runs instead of copying their payloads. Pairwise
+metric comparability checks metric/version/configuration, units, scale,
+alignment, coordinate/pose semantics, correspondence policy, and dataset
+revision. Missing, invalid, unsupported, and partial observations remain
+explicit. Execution, aggregation, persistence, APIs, and frontend work remain
+deferred.
+
 ## Phase 3.7D evaluation orchestration and persistence
 
 Phase 3.7D adds an application-independent evaluation orchestration service and

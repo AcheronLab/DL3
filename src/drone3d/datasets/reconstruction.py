@@ -9,8 +9,10 @@ from importlib.metadata import PackageNotFoundError
 
 from drone3d.contracts.calibration import CameraCalibration, DistortionModel
 from drone3d.contracts.image import PixelFormat
+from drone3d.contracts.primitives import ScaleStatus
 from drone3d.contracts.reconstruction import (
     ReconstructionFailureReason,
+    ReconstructionArtifactKind,
     ReconstructionImageSource,
     ReconstructionInputSelection,
     ReconstructionGeometryRepresentation,
@@ -48,6 +50,8 @@ class ReconstructionAdapterCapabilities:
     supports_camera_poses: bool = False
     supports_multiple_images: bool = False
     geometry_representations: tuple[ReconstructionGeometryRepresentation, ...] = ()
+    output_artifact_kinds: tuple[ReconstructionArtifactKind, ...] = ()
+    supported_scale_statuses: tuple[ScaleStatus, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -653,12 +657,14 @@ class ReconstructionExecutionService:
         run_store: object,
         *,
         decoder: ImageDecoder | None = None,
+        algorithm: ReconstructionAlgorithm | None = None,
         adapter_id: str | None = None,
         artifact_root: object | None = None,
     ) -> None:
         self.reader = reader
         self.run_store = run_store
         self.decoder = decoder
+        self.algorithm = algorithm
         self.adapter_id = adapter_id
         self.artifact_root = artifact_root
 
@@ -699,6 +705,7 @@ class ReconstructionExecutionService:
             _preflight, result = ReconstructionService(
                 self.reader,
                 decoder=self.decoder,
+                algorithm=self.algorithm,
                 adapter_id=self.adapter_id,
                 artifact_root=self.artifact_root,
                 run_id=run_id,

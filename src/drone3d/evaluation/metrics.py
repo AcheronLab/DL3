@@ -36,6 +36,8 @@ class MetricCapability:
     required_scale_statuses: tuple[ScaleStatus, ...]
     supported_alignments: tuple[AlignmentMode, ...]
     minimum_valid_samples: int
+    output_units: tuple[tuple[str, str], ...] = ()
+    supported_pose_directions: tuple[EvaluationPoseDirection, ...] = ()
 
 
 class MetricImplementation(Protocol):
@@ -174,6 +176,13 @@ class ATEMetric:
         required_scale_statuses=(ScaleStatus.METRIC, ScaleStatus.RELATIVE, ScaleStatus.ESTIMATED, ScaleStatus.EXTERNALLY_CALIBRATED),
         supported_alignments=(AlignmentMode.SE3, AlignmentMode.SIM3),
         minimum_valid_samples=3,
+        output_units=(
+            ("ate_rmse_m", "m"),
+            ("ate_mean_m", "m"),
+            ("ate_median_m", "m"),
+            ("ate_max_m", "m"),
+        ),
+        supported_pose_directions=(EvaluationPoseDirection.CAMERA_TO_WORLD,),
     )
 
     def execute(
@@ -409,9 +418,19 @@ class RPEMetric:
         name=metric_name,
         version=metric_version,
         required_coordinate_frames=(CoordinateFrame.WORLD_ENU, CoordinateFrame.CAMERA_OPTICAL),
-        required_scale_statuses=(ScaleStatus.METRIC, ScaleStatus.RELATIVE, ScaleStatus.ESTIMATED, ScaleStatus.EXTERNALLY_CALIBRATED),
+        required_scale_statuses=(ScaleStatus.METRIC, ScaleStatus.ESTIMATED, ScaleStatus.EXTERNALLY_CALIBRATED),
         supported_alignments=(AlignmentMode.NONE,),
         minimum_valid_samples=1,
+        output_units=(
+            ("rpe_translation_mean_m", "m"),
+            ("rpe_translation_rmse_m", "m"),
+            ("rpe_rotation_mean_deg", "deg"),
+            ("rpe_rotation_rmse_deg", "deg"),
+        ),
+        supported_pose_directions=(
+            EvaluationPoseDirection.CAMERA_TO_WORLD,
+            EvaluationPoseDirection.WORLD_TO_CAMERA,
+        ),
     )
 
     def execute(
@@ -567,6 +586,12 @@ class MetricEngine:
     @property
     def metric_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._implementations))
+
+    def capability_for(self, metric_id: str) -> MetricCapability | None:
+        """Resolve metric requirements without executing the metric."""
+
+        implementation = self._implementations.get(metric_id)
+        return None if implementation is None else implementation.capability
 
     def execute(
         self,

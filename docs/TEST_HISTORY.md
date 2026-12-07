@@ -490,6 +490,42 @@ installed. CUDA and ROCm were not assumed or claimed.
 The browser suite uses the real API, generates local valid/invalid/corrupt
 packages, and cleans up its temporary database, payloads, and results.
 
+## 2026-12-07 - Phase 3.8B benchmark registry and experiment planning
+
+Schema v4-to-v5 migration is verified with a temporary SQLite database holding
+legacy reconstruction/evaluation rows and indexes. Schema versions 1 through 4
+upgrade to 5; definition payloads and plan payloads are canonicalized and
+digest-checked on retrieval. Synthetic planning fixtures cover exact dataset
+revisions, adapter versions/capabilities, metric requirements, acceptance rules,
+provenance, warning/error/not-supported plans, and the no-execution boundary.
+No runtime dependencies were added.
+
+| Check | Result |
+|---|---|
+| Focused benchmark, registry, planning, evaluation, reconstruction, catalog, and core-contract tests | Passed: **150 passed**. |
+| Full Python suite | Passed: **264 passed**, 1 upstream deprecation warning. |
+| Poetry lock | Passed: **All set!** |
+| Python compilation | Passed. |
+| NumPy/cv2/PyTorch import guards | Passed. |
+| `git diff --check` | Passed. |
+
+## 2026-12-06 - Phase 3.8A benchmark architecture and contracts
+
+Added frozen, version-pinned benchmark definitions; explicit dataset/model
+variants; experiment overrides and provenance; trial/run references; result
+coverage and metric observations; and pairwise metric comparability checks.
+Benchmark execution, persistence, and aggregation remain deferred. No runtime
+dependencies were added.
+
+| Check | Result |
+|---|---|
+| Focused benchmark, evaluation, reconstruction, and core-contract tests | Passed: **95 passed**. |
+| Full Python suite | Passed: **230 passed**, 1 upstream deprecation warning. |
+| Poetry lock | Passed: **All set!** |
+| Python compilation | Passed. |
+| NumPy/cv2/PyTorch import guards | Passed. |
+| `git diff --check` | Passed. |
+
 ## 2026-12-06 - Phase 3.7D-H persistence and RPE hardening
 
 Actual temporary SQLite databases verify schema versions 1, 2, 3, and 4; legacy

@@ -14,6 +14,7 @@ from .models import (
     CATALOG_SCHEMA_VERSION,
     DATASET_SCHEMA_VERSION,
     CatalogStatistics,
+    DatasetImportMetadata,
     DatasetMetadata,
     DatasetSource,
     DatasetStatistics,
@@ -435,6 +436,41 @@ class DatasetStore:
         return DatasetSummary(
             dataset=self.get_dataset(dataset_id),
             statistics=self.get_dataset_statistics(dataset_id),
+        )
+
+    def list_imports_for_dataset(self, dataset_id: str) -> tuple[DatasetImportMetadata, ...]:
+        self.get_dataset(dataset_id, include_deleted=True)
+        with self._reader() as connection:
+            rows = connection.execute(
+                "SELECT dataset_id, import_id, format_version, observation_count, "
+                "payload_count, created_at FROM imports WHERE dataset_id=? "
+                "ORDER BY created_at, import_id",
+                (dataset_id,),
+            ).fetchall()
+        return tuple(
+            DatasetImportMetadata(
+                dataset_id=row["dataset_id"],
+                import_id=row["import_id"],
+                format_version=row["format_version"],
+                observation_count=row["observation_count"],
+                payload_count=row["payload_count"],
+                created_at=datetime.fromisoformat(row["created_at"]),
+            )
+            for row in rows
+        )
+
+    def get_import(
+        self,
+        dataset_id: str,
+        import_id: str,
+    ) -> DatasetImportMetadata | None:
+        return next(
+            (
+                record
+                for record in self.list_imports_for_dataset(dataset_id)
+                if record.import_id == import_id
+            ),
+            None,
         )
 
     def get_catalog_statistics(self) -> CatalogStatistics:

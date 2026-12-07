@@ -556,6 +556,11 @@ class SfmAlgorithm:
             ReconstructionGeometryRepresentation.SPARSE_POINT_CLOUD,
             ReconstructionGeometryRepresentation.CAMERA_TRAJECTORY,
         ),
+        output_artifact_kinds=(
+            ReconstructionArtifactKind.MANIFEST,
+            ReconstructionArtifactKind.SPARSE_POINT_CLOUD,
+        ),
+        supported_scale_statuses=(ScaleStatus.UNKNOWN,),
     )
     adapter_input_requirements = ReconstructionAdapterInputRequirements(
         minimum_images=2,

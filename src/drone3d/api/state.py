@@ -5,10 +5,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
+from pydantic import ValidationError
 
 from drone3d.contracts.reconstruction import (
     ReconstructionRunResult,
@@ -18,12 +20,42 @@ from drone3d.contracts.reconstruction import (
 from drone3d.datasets.media import MediaProcessingResult
 from drone3d.datasets.quality import DatasetQualityReport
 from drone3d.contracts.evaluation import EvaluationReport, EvaluationReportStatus
+from drone3d.contracts.benchmark import (
+    BenchmarkDiagnostic,
+    BenchmarkDiagnosticSeverity,
+    BenchmarkDefinition,
+    BenchmarkDefinitionReference,
+    BenchmarkDatasetReference,
+    BenchmarkEvaluationReference,
+    BenchmarkTrial,
+    BenchmarkTrialRecoveryReport,
+    BenchmarkTrialStatus,
+    RequiredSuccessfulMetricsCriterion,
+    TERMINAL_BENCHMARK_TRIAL_STATUSES,
+    benchmark_definition_sha256,
+    canonical_benchmark_json,
+    validate_benchmark_trial_transition,
+)
+from drone3d.contracts.benchmark_planning import (
+    BenchmarkExperimentPlan,
+    BenchmarkPlanningStatus,
+    benchmark_experiment_plan_sha256,
+    canonical_benchmark_plan_json,
+)
 
-_STATE_SCHEMA_VERSION = 4
+_STATE_SCHEMA_VERSION = 6
 
 
 class ApplicationStateError(RuntimeError):
     """Application state storage is invalid or incompatible."""
+
+
+class BenchmarkDefinitionConflictError(ApplicationStateError):
+    """A benchmark ID/version is already registered with different content."""
+
+
+class BenchmarkDefinitionIntegrityError(ApplicationStateError):
+    """A stored benchmark definition or plan failed integrity validation."""
 
 
 class ApplicationResultStore:
@@ -36,6 +68,7 @@ class ApplicationResultStore:
             raise ApplicationStateError("application state database cannot be a symlink")
         connection = self._connect()
         try:
+            connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 tables = connection.execute(
@@ -47,124 +80,102 @@ class ApplicationResultStore:
                         "unversioned application state database contains tables"
                     )
                 self._create_tables(connection)
-                connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
-                connection.commit()
-            elif version == 1:
-                self._validate_table(
-                    connection,
-                    "media_runs",
-                    {
-                        "run_id",
-                        "dataset_id",
-                        "observation_id",
-                        "source_payload_sha256",
-                        "created_at",
-                        "result_json",
-                    },
-                )
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS quality_reports ("
-                    "report_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
-                    "profile TEXT NOT NULL, created_at TEXT NOT NULL, report_json TEXT NOT NULL)"
-                )
-                self._validate_table(
-                    connection,
-                    "quality_reports",
-                    {"report_id", "dataset_id", "profile", "created_at", "report_json"},
-                )
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS reconstruction_runs ("
-                    "run_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
-                    "created_at TEXT NOT NULL, status TEXT NOT NULL, "
-                    "algorithm_id TEXT NOT NULL, result_json TEXT NOT NULL)"
-                )
-                self._validate_table(
-                    connection,
-                    "reconstruction_runs",
-                    {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
-                )
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS evaluation_runs ("
-                    "evaluation_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
-                    "created_at TEXT NOT NULL, status TEXT NOT NULL, report_json TEXT NOT NULL)"
-                )
-                self._validate_table(
-                    connection,
-                    "evaluation_runs",
-                    {"evaluation_id", "dataset_id", "created_at", "status", "report_json"},
-                )
-                connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
-                connection.commit()
-            elif version == 2:
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS reconstruction_runs ("
-                    "run_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
-                    "created_at TEXT NOT NULL, status TEXT NOT NULL, "
-                    "algorithm_id TEXT NOT NULL, result_json TEXT NOT NULL)"
-                )
-                self._validate_table(
-                    connection,
-                    "reconstruction_runs",
-                    {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
-                )
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS evaluation_runs ("
-                    "evaluation_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
-                    "created_at TEXT NOT NULL, status TEXT NOT NULL, report_json TEXT NOT NULL)"
-                )
-                self._validate_table(
-                    connection,
-                    "evaluation_runs",
-                    {"evaluation_id", "dataset_id", "created_at", "status", "report_json"},
-                )
-                connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
-                connection.commit()
-            elif version == 3:
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS evaluation_runs ("
-                    "evaluation_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
-                    "created_at TEXT NOT NULL, status TEXT NOT NULL, report_json TEXT NOT NULL)"
-                )
-                self._validate_table(
-                    connection,
-                    "evaluation_runs",
-                    {"evaluation_id", "dataset_id", "created_at", "status", "report_json"},
-                )
-                connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
-                connection.commit()
+            elif version in (1, 2, 3, 4, 5):
+                if version == 1:
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS quality_reports ("
+                        "report_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+                        "profile TEXT NOT NULL, created_at TEXT NOT NULL, report_json TEXT NOT NULL)"
+                    )
+                if version <= 2:
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS reconstruction_runs ("
+                        "run_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+                        "created_at TEXT NOT NULL, status TEXT NOT NULL, "
+                        "algorithm_id TEXT NOT NULL, result_json TEXT NOT NULL)"
+                    )
+                if version <= 3:
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS evaluation_runs ("
+                        "evaluation_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
+                        "created_at TEXT NOT NULL, status TEXT NOT NULL, report_json TEXT NOT NULL)"
+                    )
+                if version <= 4:
+                    self._create_benchmark_tables(connection)
+                self._create_benchmark_trial_table(connection)
             elif version != _STATE_SCHEMA_VERSION:
                 raise ApplicationStateError(
                     f"unsupported application state schema version: {version}"
                 )
-            else:
-                self._validate_table(
-                    connection,
-                    "media_runs",
-                    {
-                        "run_id",
-                        "dataset_id",
-                        "observation_id",
-                        "source_payload_sha256",
-                        "created_at",
-                        "result_json",
-                    },
-                )
-                self._validate_table(
-                    connection,
-                    "quality_reports",
-                    {"report_id", "dataset_id", "profile", "created_at", "report_json"},
-                )
-                self._validate_table(
-                    connection,
-                    "reconstruction_runs",
-                    {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
-                )
-                self._validate_table(
-                    connection,
-                    "evaluation_runs",
-                    {"evaluation_id", "dataset_id", "created_at", "status", "report_json"},
-                )
-        except sqlite3.Error:
+            self._validate_table(
+                connection,
+                "media_runs",
+                {
+                    "run_id",
+                    "dataset_id",
+                    "observation_id",
+                    "source_payload_sha256",
+                    "created_at",
+                    "result_json",
+                },
+            )
+            self._validate_table(
+                connection,
+                "quality_reports",
+                {"report_id", "dataset_id", "profile", "created_at", "report_json"},
+            )
+            self._validate_table(
+                connection,
+                "reconstruction_runs",
+                {"run_id", "dataset_id", "created_at", "status", "algorithm_id", "result_json"},
+            )
+            self._validate_table(
+                connection,
+                "evaluation_runs",
+                {"evaluation_id", "dataset_id", "created_at", "status", "report_json"},
+            )
+            self._validate_table(
+                connection,
+                "benchmark_definitions",
+                {"benchmark_id", "version", "definition_sha256", "created_at", "definition_json"},
+            )
+            self._validate_table(
+                connection,
+                "benchmark_plans",
+                {
+                    "plan_sha256",
+                    "benchmark_id",
+                    "benchmark_version",
+                    "definition_sha256",
+                    "experiment_id",
+                    "created_at",
+                    "status",
+                    "plan_json",
+                },
+            )
+            self._validate_table(
+                connection,
+                "benchmark_trials",
+                {
+                    "trial_id",
+                    "plan_sha256",
+                    "benchmark_id",
+                    "benchmark_version",
+                    "definition_sha256",
+                    "experiment_id",
+                    "variant_id",
+                    "attempt_id",
+                    "status",
+                    "created_at",
+                    "started_at",
+                    "completed_at",
+                    "trial_json",
+                },
+            )
+            if version != _STATE_SCHEMA_VERSION:
+                connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
+            connection.commit()
+        except BaseException:
             connection.rollback()
             raise
         finally:
@@ -194,6 +205,48 @@ class ApplicationResultStore:
             "evaluation_id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL, "
             "created_at TEXT NOT NULL, status TEXT NOT NULL, report_json TEXT NOT NULL)"
         )
+        ApplicationResultStore._create_benchmark_tables(connection)
+        ApplicationResultStore._create_benchmark_trial_table(connection)
+
+    @staticmethod
+    def _create_benchmark_tables(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS benchmark_definitions ("
+            "benchmark_id TEXT NOT NULL, version TEXT NOT NULL, "
+            "definition_sha256 TEXT NOT NULL, created_at TEXT NOT NULL, "
+            "definition_json TEXT NOT NULL, PRIMARY KEY(benchmark_id, version))"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS benchmark_plans ("
+            "plan_sha256 TEXT PRIMARY KEY, benchmark_id TEXT NOT NULL, "
+            "benchmark_version TEXT NOT NULL, definition_sha256 TEXT NOT NULL, "
+            "experiment_id TEXT NOT NULL, created_at TEXT NOT NULL, "
+            "status TEXT NOT NULL, plan_json TEXT NOT NULL, "
+            "FOREIGN KEY(benchmark_id, benchmark_version) "
+            "REFERENCES benchmark_definitions(benchmark_id, version))"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS benchmark_plans_history_idx "
+            "ON benchmark_plans(created_at, experiment_id, plan_sha256)"
+        )
+
+    @staticmethod
+    def _create_benchmark_trial_table(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS benchmark_trials ("
+            "trial_id TEXT PRIMARY KEY, plan_sha256 TEXT NOT NULL, "
+            "benchmark_id TEXT NOT NULL, benchmark_version TEXT NOT NULL, "
+            "definition_sha256 TEXT NOT NULL, experiment_id TEXT NOT NULL, "
+            "variant_id TEXT NOT NULL, attempt_id TEXT NOT NULL, "
+            "status TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, "
+            "completed_at TEXT, trial_json TEXT NOT NULL, "
+            "UNIQUE(plan_sha256, variant_id, attempt_id), "
+            "FOREIGN KEY(plan_sha256) REFERENCES benchmark_plans(plan_sha256))"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS benchmark_trials_history_idx "
+            "ON benchmark_trials(experiment_id, created_at, trial_id)"
+        )
 
     @staticmethod
     def _validate_table(
@@ -212,6 +265,7 @@ class ApplicationResultStore:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 30000")
         return connection
 
@@ -221,6 +275,19 @@ class ApplicationResultStore:
         try:
             with connection:
                 yield connection
+        finally:
+            connection.close()
+
+    @contextmanager
+    def _immediate_transaction(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
         finally:
             connection.close()
 
@@ -375,6 +442,536 @@ class ApplicationResultStore:
                 recovered += 1
         return recovered
 
+    def register_benchmark_definition(
+        self,
+        definition: BenchmarkDefinition,
+    ) -> BenchmarkDefinitionReference:
+        """Store a new immutable definition version with its canonical digest."""
+
+        serialized = canonical_benchmark_json(definition)
+        digest = benchmark_definition_sha256(definition)
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._transaction() as connection:
+            try:
+                connection.execute(
+                    "INSERT INTO benchmark_definitions "
+                    "(benchmark_id, version, definition_sha256, created_at, definition_json) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (definition.benchmark_id, definition.version, digest, created_at, serialized),
+                )
+            except sqlite3.IntegrityError as error:
+                row = connection.execute(
+                    "SELECT benchmark_id, version, definition_sha256, definition_json "
+                    "FROM benchmark_definitions WHERE benchmark_id=? AND version=?",
+                    (definition.benchmark_id, definition.version),
+                ).fetchone()
+                if row is None:
+                    raise ApplicationStateError("benchmark definition registration failed") from error
+                existing = self._decode_benchmark_definition(row)
+                if benchmark_definition_sha256(existing) != digest:
+                    raise BenchmarkDefinitionConflictError(
+                        "benchmark definition identity is already registered with different content"
+                    ) from error
+                raise ApplicationStateError("benchmark definition version is already registered") from error
+        return definition.reference()
+
+    @staticmethod
+    def _decode_benchmark_definition(row: sqlite3.Row) -> BenchmarkDefinition:
+        try:
+            definition = BenchmarkDefinition.model_validate_json(row["definition_json"])
+        except (ValidationError, ValueError, TypeError) as error:
+            raise BenchmarkDefinitionIntegrityError(
+                "stored benchmark definition payload is malformed"
+            ) from error
+        if (
+            definition.benchmark_id != row["benchmark_id"]
+            or definition.version != row["version"]
+        ):
+            raise BenchmarkDefinitionIntegrityError(
+                "stored benchmark definition identity does not match its registry key"
+            )
+        canonical = canonical_benchmark_json(definition)
+        if canonical != row["definition_json"]:
+            raise BenchmarkDefinitionIntegrityError(
+                "stored benchmark definition payload is not canonical"
+            )
+        if benchmark_definition_sha256(definition) != row["definition_sha256"]:
+            raise BenchmarkDefinitionIntegrityError(
+                "stored benchmark definition digest does not match its payload"
+            )
+        return definition
+
+    def get_benchmark_definition(
+        self,
+        benchmark_id: str,
+        version: str,
+    ) -> BenchmarkDefinition | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT benchmark_id, version, definition_sha256, definition_json "
+                "FROM benchmark_definitions WHERE benchmark_id=? AND version=?",
+                (benchmark_id, version),
+            ).fetchone()
+        return None if row is None else self._decode_benchmark_definition(row)
+
+    def resolve_benchmark_definition(
+        self,
+        reference: BenchmarkDefinitionReference,
+    ) -> BenchmarkDefinition | None:
+        definition = self.get_benchmark_definition(reference.benchmark_id, reference.version)
+        if definition is None:
+            return None
+        if benchmark_definition_sha256(definition) != reference.definition_sha256:
+            raise BenchmarkDefinitionIntegrityError(
+                "benchmark definition reference digest does not match the registered version"
+            )
+        return definition
+
+    def list_benchmark_definitions(self) -> tuple[BenchmarkDefinition, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT benchmark_id, version, definition_sha256, definition_json "
+                "FROM benchmark_definitions ORDER BY benchmark_id, version"
+            ).fetchall()
+        return tuple(self._decode_benchmark_definition(row) for row in rows)
+
+    def record_benchmark_plan(self, plan: BenchmarkExperimentPlan) -> str:
+        plan_digest = benchmark_experiment_plan_sha256(plan)
+        if plan.plan_sha256 != plan_digest:
+            raise BenchmarkDefinitionIntegrityError("benchmark plan digest does not match its content")
+        serialized = canonical_benchmark_json(plan)
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._transaction() as connection:
+            definition_row = connection.execute(
+                "SELECT benchmark_id, version, definition_sha256, definition_json "
+                "FROM benchmark_definitions WHERE benchmark_id=? AND version=?",
+                (plan.definition_reference.benchmark_id, plan.definition_reference.version),
+            ).fetchone()
+            if definition_row is None:
+                raise ApplicationStateError("benchmark plan definition is not registered")
+            definition = self._decode_benchmark_definition(definition_row)
+            if definition.reference() != plan.definition_reference:
+                raise BenchmarkDefinitionIntegrityError(
+                    "benchmark plan does not reference the exact registered definition digest"
+                )
+            try:
+                connection.execute(
+                    "INSERT INTO benchmark_plans "
+                    "(plan_sha256, benchmark_id, benchmark_version, definition_sha256, "
+                    "experiment_id, created_at, status, plan_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        plan_digest,
+                        plan.definition_reference.benchmark_id,
+                        plan.definition_reference.version,
+                        plan.definition_reference.definition_sha256,
+                        plan.experiment_id,
+                        created_at,
+                        plan.status.value,
+                        serialized,
+                    ),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ApplicationStateError("benchmark plan is already persisted") from error
+        return plan_digest
+
+    def _decode_benchmark_plan(
+        self,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+    ) -> BenchmarkExperimentPlan:
+        try:
+            plan = BenchmarkExperimentPlan.model_validate_json(row["plan_json"])
+        except (ValidationError, ValueError, TypeError) as error:
+            raise BenchmarkDefinitionIntegrityError("stored benchmark plan is malformed") from error
+        if canonical_benchmark_json(plan) != row["plan_json"]:
+            raise BenchmarkDefinitionIntegrityError("stored benchmark plan payload is not canonical")
+        if benchmark_experiment_plan_sha256(plan) != row["plan_sha256"]:
+            raise BenchmarkDefinitionIntegrityError("stored benchmark plan digest does not match its payload")
+        reference = plan.definition_reference
+        if (
+            reference.benchmark_id != row["benchmark_id"]
+            or reference.version != row["benchmark_version"]
+            or reference.definition_sha256 != row["definition_sha256"]
+            or plan.experiment_id != row["experiment_id"]
+            or plan.status.value != row["status"]
+        ):
+            raise BenchmarkDefinitionIntegrityError("stored plan index columns disagree with payload")
+        definition_row = connection.execute(
+            "SELECT benchmark_id, version, definition_sha256, definition_json "
+            "FROM benchmark_definitions WHERE benchmark_id=? AND version=?",
+            (reference.benchmark_id, reference.version),
+        ).fetchone()
+        if definition_row is None:
+            raise BenchmarkDefinitionIntegrityError("stored plan references a missing definition")
+        definition = self._decode_benchmark_definition(definition_row)
+        if definition.reference() != reference:
+            raise BenchmarkDefinitionIntegrityError("stored plan definition reference is not exact")
+        return plan
+
+    def get_benchmark_plan(self, plan_sha256: str) -> BenchmarkExperimentPlan | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT plan_sha256, benchmark_id, benchmark_version, definition_sha256, "
+                "experiment_id, status, plan_json FROM benchmark_plans WHERE plan_sha256=?",
+                (plan_sha256,),
+            ).fetchone()
+            return None if row is None else self._decode_benchmark_plan(connection, row)
+
+    def list_benchmark_plans_for_experiment(
+        self,
+        experiment_id: str,
+    ) -> tuple[BenchmarkExperimentPlan, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT plan_sha256, benchmark_id, benchmark_version, definition_sha256, "
+                "experiment_id, status, plan_json FROM benchmark_plans "
+                "WHERE experiment_id=? ORDER BY created_at, plan_sha256",
+                (experiment_id,),
+            ).fetchall()
+            return tuple(self._decode_benchmark_plan(connection, row) for row in rows)
+
+    def list_benchmark_plans(self) -> tuple[BenchmarkExperimentPlan, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT plan_sha256, benchmark_id, benchmark_version, definition_sha256, "
+                "experiment_id, status, plan_json FROM benchmark_plans "
+                "ORDER BY created_at, experiment_id, plan_sha256"
+            ).fetchall()
+            return tuple(self._decode_benchmark_plan(connection, row) for row in rows)
+
+    @staticmethod
+    def _trial_plan_variant(
+        connection: sqlite3.Connection,
+        trial: BenchmarkTrial,
+    ) -> tuple[BenchmarkExperimentPlan, object]:
+        if trial.plan_sha256 is None:
+            raise BenchmarkDefinitionIntegrityError("trial does not reference a persisted plan")
+        row = connection.execute(
+            "SELECT plan_sha256, benchmark_id, benchmark_version, definition_sha256, "
+            "experiment_id, status, plan_json FROM benchmark_plans WHERE plan_sha256=?",
+            (trial.plan_sha256,),
+        ).fetchone()
+        if row is None:
+            raise BenchmarkDefinitionIntegrityError("trial references a missing plan")
+        plan = ApplicationResultStore._decode_benchmark_plan(connection, row)
+        if (
+            trial.experiment_id != plan.experiment_id
+            or trial.definition_reference != plan.definition_reference
+        ):
+            raise BenchmarkDefinitionIntegrityError("trial identity differs from its referenced plan")
+        planned_variant = next(
+            (item for item in plan.variants if item.variant_id == trial.variant_id),
+            None,
+        )
+        if planned_variant is None:
+            raise BenchmarkDefinitionIntegrityError("trial references a variant absent from its plan")
+        expected_dataset = BenchmarkDatasetReference(
+            dataset_id=planned_variant.resolved_dataset.dataset_id,
+            schema_version=planned_variant.resolved_dataset.schema_version,
+            import_id=planned_variant.resolved_dataset.import_id,
+        )
+        if (
+            trial.dataset != expected_dataset
+            or trial.effective_model_identity != planned_variant.effective_model_identity
+            or trial.input_selection is None
+            or trial.input_selection.dataset_id != expected_dataset.dataset_id
+        ):
+            raise BenchmarkDefinitionIntegrityError("trial inputs or model identity differ from its plan")
+        required_evaluation = any(item.specification.required for item in plan.metrics) or any(
+            isinstance(criterion, RequiredSuccessfulMetricsCriterion)
+            for criterion in plan.acceptance_criteria
+        )
+        if trial.evaluation_required is not required_evaluation:
+            raise BenchmarkDefinitionIntegrityError("trial evaluation intent differs from the plan")
+        return plan, planned_variant
+
+    def _validate_trial_run_references(
+        self,
+        connection: sqlite3.Connection,
+        trial: BenchmarkTrial,
+    ) -> None:
+        reconstruction_result = None
+        if trial.reconstruction_run_id is not None:
+            row = connection.execute(
+                "SELECT dataset_id, result_json FROM reconstruction_runs WHERE run_id=?",
+                (trial.reconstruction_run_id,),
+            ).fetchone()
+            if row is None:
+                raise BenchmarkDefinitionIntegrityError("trial references a missing reconstruction run")
+            try:
+                reconstruction_result = ReconstructionRunResult.model_validate_json(row["result_json"])
+            except (ValidationError, ValueError, TypeError) as error:
+                raise BenchmarkDefinitionIntegrityError("referenced reconstruction run is malformed") from error
+            if (
+                row["dataset_id"] != trial.dataset.dataset_id
+                or reconstruction_result.dataset_id != trial.dataset.dataset_id
+                or reconstruction_result.selection != trial.input_selection
+                or reconstruction_result.sources != trial.source_references
+            ):
+                raise BenchmarkDefinitionIntegrityError("reconstruction run identity differs from trial")
+        if trial.evaluation_run_id is not None:
+            row = connection.execute(
+                "SELECT dataset_id, report_json FROM evaluation_runs WHERE evaluation_id=?",
+                (trial.evaluation_run_id,),
+            ).fetchone()
+            if row is None:
+                raise BenchmarkDefinitionIntegrityError("trial references a missing evaluation report")
+            try:
+                report = EvaluationReport.model_validate_json(row["report_json"])
+            except (ValidationError, ValueError, TypeError) as error:
+                raise BenchmarkDefinitionIntegrityError("referenced evaluation report is malformed") from error
+            if (
+                row["dataset_id"] != trial.dataset.dataset_id
+                or report.evaluation_id != trial.evaluation_run_id
+                or report.request.dataset_id != trial.dataset.dataset_id
+                or report.request.reconstruction_run_id != trial.reconstruction_run_id
+            ):
+                raise BenchmarkDefinitionIntegrityError("evaluation report identity differs from trial")
+            if trial.evaluation_report_sha256 is not None:
+                report_digest = sha256(canonical_benchmark_json(report).encode("utf-8")).hexdigest()
+                if report_digest != trial.evaluation_report_sha256:
+                    raise BenchmarkDefinitionIntegrityError("evaluation report digest differs from trial")
+        if trial.artifact_references:
+            if reconstruction_result is None:
+                raise BenchmarkDefinitionIntegrityError("trial artifacts require a reconstruction run")
+            artifact_index = {
+                (artifact.kind, artifact.sha256, artifact.storage_reference, artifact.filename)
+                for artifact in reconstruction_result.artifacts
+            }
+            for artifact in trial.artifact_references:
+                if (
+                    artifact.run_id != trial.reconstruction_run_id
+                    or (artifact.kind, artifact.sha256, artifact.storage_reference, artifact.filename)
+                    not in artifact_index
+                ):
+                    raise BenchmarkDefinitionIntegrityError("trial artifact reference differs from reconstruction run")
+
+    @staticmethod
+    def _trial_row_values(trial: BenchmarkTrial) -> tuple[object, ...]:
+        return (
+            trial.status.value,
+            trial.started_at.isoformat() if trial.started_at is not None else None,
+            trial.completed_at.isoformat() if trial.completed_at is not None else None,
+            canonical_benchmark_json(trial),
+            trial.trial_id,
+        )
+
+    def record_benchmark_trial(self, trial: BenchmarkTrial) -> str:
+        """Persist one deterministic materialization; this method never executes it."""
+
+        self.record_benchmark_trials((trial,))
+        return trial.trial_id
+
+    def record_benchmark_trials(self, trials: tuple[BenchmarkTrial, ...]) -> tuple[str, ...]:
+        if not trials:
+            raise ApplicationStateError("trial materialization requires at least one trial")
+        trial_ids = tuple(trial.trial_id for trial in trials)
+        if len(set(trial_ids)) != len(trial_ids):
+            raise ApplicationStateError("trial materialization contains duplicate trial IDs")
+        with self._immediate_transaction() as connection:
+            for trial in trials:
+                if trial.status is not BenchmarkTrialStatus.PENDING:
+                    raise ApplicationStateError("newly materialized benchmark trials must be PENDING")
+                self._trial_plan_variant(connection, trial)
+                self._validate_trial_run_references(connection, trial)
+                try:
+                    connection.execute(
+                        "INSERT INTO benchmark_trials "
+                        "(trial_id, plan_sha256, benchmark_id, benchmark_version, definition_sha256, "
+                        "experiment_id, variant_id, attempt_id, status, created_at, started_at, "
+                        "completed_at, trial_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            trial.trial_id,
+                            trial.plan_sha256,
+                            trial.definition_reference.benchmark_id,
+                            trial.definition_reference.version,
+                            trial.definition_reference.definition_sha256,
+                            trial.experiment_id,
+                            trial.variant_id,
+                            trial.attempt_id,
+                            trial.status.value,
+                            trial.created_at.isoformat(),
+                            None,
+                            None,
+                            canonical_benchmark_json(trial),
+                        ),
+                    )
+                except sqlite3.IntegrityError as error:
+                    raise ApplicationStateError(
+                        f"benchmark trial materialization already exists: {trial.trial_id}"
+                    ) from error
+        return trial_ids
+
+    def _decode_benchmark_trial(
+        self,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+    ) -> BenchmarkTrial:
+        try:
+            trial = BenchmarkTrial.model_validate_json(row["trial_json"])
+        except (ValidationError, ValueError, TypeError) as error:
+            raise BenchmarkDefinitionIntegrityError("stored benchmark trial is malformed") from error
+        if canonical_benchmark_json(trial) != row["trial_json"]:
+            raise BenchmarkDefinitionIntegrityError("stored benchmark trial payload is not canonical")
+        if (
+            trial.trial_id != row["trial_id"]
+            or trial.plan_sha256 != row["plan_sha256"]
+            or trial.experiment_id != row["experiment_id"]
+            or trial.variant_id != row["variant_id"]
+            or trial.attempt_id != row["attempt_id"]
+            or trial.status.value != row["status"]
+            or trial.definition_reference.benchmark_id != row["benchmark_id"]
+            or trial.definition_reference.version != row["benchmark_version"]
+            or trial.definition_reference.definition_sha256 != row["definition_sha256"]
+            or trial.created_at.isoformat() != row["created_at"]
+            or (trial.started_at.isoformat() if trial.started_at else None) != row["started_at"]
+            or (trial.completed_at.isoformat() if trial.completed_at else None) != row["completed_at"]
+        ):
+            raise BenchmarkDefinitionIntegrityError("trial index columns disagree with its payload")
+        self._trial_plan_variant(connection, trial)
+        self._validate_trial_run_references(connection, trial)
+        return trial
+
+    def get_benchmark_trial(self, trial_id: str) -> BenchmarkTrial | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM benchmark_trials WHERE trial_id=?",
+                (trial_id,),
+            ).fetchone()
+            return None if row is None else self._decode_benchmark_trial(connection, row)
+
+    def list_benchmark_trials_for_experiment(
+        self,
+        experiment_id: str,
+    ) -> tuple[BenchmarkTrial, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM benchmark_trials WHERE experiment_id=? "
+                "ORDER BY created_at, trial_id",
+                (experiment_id,),
+            ).fetchall()
+            return tuple(self._decode_benchmark_trial(connection, row) for row in rows)
+
+    def update_benchmark_trial(
+        self,
+        trial_id: str,
+        updated: BenchmarkTrial,
+        *,
+        expected_status: BenchmarkTrialStatus | None = None,
+    ) -> None:
+        with self._immediate_transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM benchmark_trials WHERE trial_id=?",
+                (trial_id,),
+            ).fetchone()
+            if row is None:
+                raise ApplicationStateError("benchmark trial to update was not found")
+            current = self._decode_benchmark_trial(connection, row)
+            if expected_status is not None and current.status is not expected_status:
+                raise ApplicationStateError(
+                    f"benchmark trial is {current.status.value}, expected {expected_status.value}"
+                )
+            if current.status in TERMINAL_BENCHMARK_TRIAL_STATUSES:
+                raise ApplicationStateError("terminal benchmark trials are immutable")
+            if updated.trial_id != current.trial_id:
+                raise ApplicationStateError("benchmark trial identity cannot change")
+            validate_benchmark_trial_transition(current.status, updated.status)
+            immutable_fields = (
+                "experiment_id",
+                "variant_id",
+                "definition_reference",
+                "plan_sha256",
+                "attempt_id",
+                "created_at",
+                "dataset",
+                "input_selection",
+                "source_references",
+                "effective_model_identity",
+                "evaluation_required",
+                "provenance",
+            )
+            if any(getattr(current, field) != getattr(updated, field) for field in immutable_fields):
+                raise ApplicationStateError("benchmark trial materialization identity cannot change")
+            if current.reconstruction_run_id is not None and current.reconstruction_run_id != updated.reconstruction_run_id:
+                raise ApplicationStateError("reconstruction run reference cannot be replaced")
+            if current.evaluation_run_id is not None and current.evaluation_run_id != updated.evaluation_run_id:
+                raise ApplicationStateError("evaluation run reference cannot be replaced")
+            if updated.warnings[:len(current.warnings)] != current.warnings:
+                raise ApplicationStateError("existing trial warnings cannot be removed or rewritten")
+            if updated.failures[:len(current.failures)] != current.failures:
+                raise ApplicationStateError("existing trial failures cannot be removed or rewritten")
+            if updated.artifact_references[:len(current.artifact_references)] != current.artifact_references:
+                raise ApplicationStateError("existing artifact references cannot be removed or rewritten")
+            for provenance_field in ("execution_provenance", "evaluation_provenance"):
+                previous = getattr(current, provenance_field)
+                if previous is None:
+                    continue
+                next_provenance = getattr(updated, provenance_field)
+                next_facts = {
+                    fact.field: fact for fact in next_provenance.facts
+                } if next_provenance is not None else {}
+                if any(next_facts.get(fact.field) != fact for fact in previous.facts):
+                    raise ApplicationStateError(
+                        f"captured {provenance_field.replace('_', ' ')} cannot be removed or rewritten"
+                    )
+            self._validate_trial_run_references(connection, updated)
+            cursor = connection.execute(
+                "UPDATE benchmark_trials SET status=?, started_at=?, completed_at=?, trial_json=? "
+                "WHERE trial_id=? AND status=?",
+                self._trial_row_values(updated)[:4] + (trial_id, current.status.value),
+            )
+            if cursor.rowcount != 1:
+                raise ApplicationStateError("benchmark trial state changed concurrently")
+
+    def recover_interrupted_benchmark_trials(self) -> BenchmarkTrialRecoveryReport:
+        """Leave PENDING trials recoverable; mark RUNNING outcomes unknown without rerunning."""
+
+        pending_ids: list[str] = []
+        unknown_ids: list[str] = []
+        with self._immediate_transaction() as connection:
+            rows = connection.execute(
+                "SELECT * FROM benchmark_trials WHERE status IN (?, ?) ORDER BY created_at, trial_id",
+                (BenchmarkTrialStatus.PENDING.value, BenchmarkTrialStatus.RUNNING.value),
+            ).fetchall()
+            for row in rows:
+                trial = self._decode_benchmark_trial(connection, row)
+                if trial.status is BenchmarkTrialStatus.PENDING:
+                    pending_ids.append(trial.trial_id)
+                    continue
+                validate_benchmark_trial_transition(
+                    BenchmarkTrialStatus.RUNNING,
+                    BenchmarkTrialStatus.OUTCOME_UNKNOWN,
+                )
+                updated = trial.model_copy(update={
+                    "status": BenchmarkTrialStatus.OUTCOME_UNKNOWN,
+                    "completed_at": datetime.now(timezone.utc),
+                    "failures": trial.failures + (BenchmarkDiagnostic(
+                        code="execution_interrupted_outcome_unknown",
+                        message="The process stopped while the trial was RUNNING; execution outcome is unknown and was not retried.",
+                        severity=BenchmarkDiagnosticSeverity.ERROR,
+                    ),),
+                })
+                validated = BenchmarkTrial.model_validate_json(updated.model_dump_json())
+                cursor = connection.execute(
+                    "UPDATE benchmark_trials SET status=?, completed_at=?, trial_json=? "
+                    "WHERE trial_id=? AND status=?",
+                    (
+                        validated.status.value,
+                        validated.completed_at.isoformat(),
+                        canonical_benchmark_json(validated),
+                        validated.trial_id,
+                        BenchmarkTrialStatus.RUNNING.value,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise ApplicationStateError("interrupted trial changed concurrently")
+                unknown_ids.append(validated.trial_id)
+        return BenchmarkTrialRecoveryReport(
+            recoverable_pending_trial_ids=tuple(pending_ids),
+            outcome_unknown_trial_ids=tuple(unknown_ids),
+        )
+
     def record_evaluation(self, report: EvaluationReport) -> str:
         with self._transaction() as connection:
             try:
@@ -394,6 +991,11 @@ class ApplicationResultStore:
                 raise ApplicationStateError("evaluation record already exists") from error
         return report.evaluation_id
 
+    @staticmethod
+    def _decode_evaluation_report(serialized: str) -> dict[str, object]:
+        report = EvaluationReport.model_validate_json(serialized)
+        return report.model_dump(mode="json")
+
     def get_evaluation(self, evaluation_id: str) -> dict[str, object] | None:
         with self._connection() as connection:
             row = connection.execute(
@@ -408,7 +1010,7 @@ class ApplicationResultStore:
             "dataset_id": row["dataset_id"],
             "created_at": row["created_at"],
             "status": row["status"],
-            "report": json.loads(row["report_json"]),
+            "report": self._decode_evaluation_report(row["report_json"]),
         }
 
     def list_evaluations_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
@@ -424,7 +1026,7 @@ class ApplicationResultStore:
                 "dataset_id": row["dataset_id"],
                 "created_at": row["created_at"],
                 "status": row["status"],
-                "report": json.loads(row["report_json"]),
+                "report": self._decode_evaluation_report(row["report_json"]),
             }
             for row in rows
         ]

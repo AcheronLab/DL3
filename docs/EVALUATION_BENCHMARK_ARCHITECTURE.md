@@ -1,6 +1,6 @@
 # DRONE LAB 3.0 — Evaluation and Benchmark Architecture
 
-Status: architecture proposal with a dependency-free Phase 3.7B core contract and frame-correspondence implementation. Runtime evaluation orchestration and benchmark persistence remain unimplemented.
+Status: dependency-free evaluation orchestration, evaluation persistence, Phase 3.8A benchmark contracts, and Phase 3.8B definition registry/experiment planning are implemented. Trial execution, statistical aggregation, and benchmark APIs remain deferred.
 
 ## 1. Current implementation inventory
 
@@ -31,14 +31,12 @@ Status: architecture proposal with a dependency-free Phase 3.7B core contract an
 - Reconstruction `RelativeCameraPose` is a local, unknown-relative representation, not a canonical world metric pose.
 - Artifact metadata identifies coordinate and scale when supplied, but does not establish ground-truth availability or metric validity.
 
-### Missing
+### Missing or deferred
 
-- RPE or relative-pose metric implementation.
-- Ground-truth discovery and frame-ID association layer.
-- Evaluation request, run, report, or result persistence.
+- General ground-truth discovery and dataset-wide association; the evaluation request currently accepts explicit frame IDs and references.
 - Evaluation API or frontend workflow.
-- Benchmark experiment/result persistence.
-- Dataset-version and reconstruction-run reference linking for evaluation.
+- Benchmark trial execution, run-level benchmark persistence, and API.
+- Statistical aggregation, repeat analysis, and exportable benchmark reports.
 - Point-cloud Chamfer, Hausdorff, completeness, precision/recall, or coverage metrics.
 - Dense depth per-frame result contracts beyond basic array statistics.
 - Runtime/resource and repeat aggregation contracts.
@@ -71,7 +69,7 @@ Existing ATE regressions remain unchanged. ATE SE(3) alignment is limited to met
 
 RPE convention: for camera-to-world poses, each interval uses $T_i^{-1}T_j$. For world-to-camera poses, it uses $T_jT_i^{-1}$. The error relative transform is $T_{GT,i:j}^{-1}T_{Pred,i:j}$. Translation error is the Euclidean norm of the error transform translation in meters. Rotation error is the principal angle of the error rotation in degrees. This convention is documented but is not claimed compatible with an external implementation until independently verified.
 
-RPE frame intervals are currently only `consecutive_correspondences`: intervals pair consecutive entries in the deterministic sorted intersection of stable frame-ID correspondence. Irregular frame IDs do not use array-position matching, timestamps, interpolation, or time-distance intervals. Two matched poses are required. Missing and duplicate correspondence data is rejected. Unknown-relative and relative RPE is rejected because direct meter/degree relative errors require metric or externally calibrated scale. Alignment is none for RPE.
+RPE frame intervals are currently only `consecutive_correspondences`: candidate pairs follow the prediction reference's frame-ID order and include only uniquely matched poses. Both IDs must be adjacent in the original prediction and ground-truth frame-ID lists; ground-truth source indices validate adjacency but never reverse pair direction. Irregular or non-numeric frame IDs are not parsed, and timestamps, interpolation, or time-distance intervals are not used. Missing or unmatched intermediate frames prevent bridging a gap, and duplicate IDs are excluded by correspondence validation. Unknown-relative and relative RPE is rejected because direct meter/degree relative errors require metric or externally calibrated scale. Alignment is none for RPE.
 
 Future depth, point-cloud, coverage, and external RPE conventions remain unimplemented. Evaluation persistence, API, frontend, and benchmark execution remain outside this phase.
 
@@ -88,6 +86,87 @@ The following contracts are implemented independently of reconstruction adapters
 `correspond_frames()` performs exact stable frame-ID matching only. It never matches by array position or timestamp, never silently reorders source data, preserves original source indices, rejects duplicate IDs from accepted correspondence, and returns deterministic sorted output. Timestamp matching remains deferred.
 
 `validate_evaluation_inputs()` validates reference identity, exact frame coverage when requested, minimum correspondence count, coordinate frame, pose direction, translation unit, scale status, pose frame direction, and finite/right-handed rigid pose matrices. It never inverts, converts, interpolates, or infers data.
+
+## Phase 3.8A audit: reuse and gaps
+
+The contract audit found canonical existing representations for the lower-level concepts: `EvaluationConfiguration`, `MetricResult`, `MetricStatus`, `EvaluationReport`, and `EvaluationProvenance`; `ReconstructionAlgorithmIdentity`, `ReconstructionExecutionEnvironment`, `ReconstructionRunResult`, `ReconstructionStatus`, and `ReconstructionProvenance`; and dataset catalog `dataset_id`, schema version, import ID, and observation IDs. `BenchmarkEvaluationConfiguration` is a frozen specialization of the shared evaluation configuration, not a second schema. Adapter identity and capability declarations remain owned by the reconstruction adapter boundary. Benchmark contracts reference and compose these types rather than redefining evaluation outputs, model identity, dataset identity, or run payloads.
+
+Before Phase 3.8A, the architecture had no versioned reusable benchmark definition, immutable definition reference, explicit dataset/model/configuration variant, trial-to-run references, typed provenance availability, or pairwise metric-comparability record. These are the new responsibilities; execution, persistence, and aggregation are not.
+
+## Phase 3.8A benchmark model
+
+- **Benchmark definition** is a result-free, frozen specification containing benchmark ID and semantic version, dataset and adapter selection requirements, evaluation settings, requested metric identities/configurations, provenance requirements, scientific constraints, and optional acceptance criteria. Its reference pins ID, version, and a canonical content SHA-256. A material change requires a new definition version.
+- **Benchmark experiment** pins one definition reference, creation time, explicit execution intent and lifecycle state, typed experiment overrides, execution provenance, explicit variants, and trial IDs.
+- **Experiment variant** pairs one dataset selection with one adapter and an existing `ReconstructionAlgorithmIdentity`, including its effective model configuration and any supplied model/checkpoint metadata. Variants are explicitly enumerated; no dataset-by-model Cartesian product or unsupported capability claim is inferred.
+- **Benchmark trial** identifies one experiment and variant, an explicit lifecycle/outcome, optional reconstruction and evaluation run IDs, and structured warnings/failure diagnostics. Run payloads are referenced, not copied.
+- **Benchmark result** identifies experiment, trial, variant, dataset, and model, records correspondence coverage, and contains metric observations that reference evaluation reports and reuse the canonical `MetricResult`. Missing observations have an explicit state and no numeric value.
+
+```mermaid
+flowchart LR
+  D[Versioned benchmark definition] -->|ID, version, digest| E[Experiment]
+  E --> V[Explicit dataset/model variants]
+  V --> T[Benchmark trial]
+  T -->|run reference| R[Reconstruction run]
+  R -->|run reference| X[Evaluation report]
+  X --> M[MetricResult observation]
+  M --> B[Benchmark result and comparability metadata]
+```
+
+### Pairwise metric comparability
+
+Comparability is a pairwise compatibility decision, not a metric calculation or aggregation. Direct comparison requires matching metric ID and definition version, effective configuration, per-output-key units, scale semantics, alignment mode, coordinate frame, pose direction, correspondence policy, and dataset identity/revision. Successful/partial observations validate their typed settings and alignment against the source `MetricResult`; a mismatch is rejected rather than trusting caller-supplied compatibility metadata. A missing dataset revision or output unit is not assumed to match. Variant IDs remain attached to both sides so the model/configuration dimension under comparison is traceable; different model variants are expected, but different dataset revisions are incompatible. The decision reports comparable, incompatible, missing, invalid, unsupported, or partial states with reason codes. Missing, invalid, unsupported, failed, and partial observations are never replaced with zero or silently treated as successful values.
+
+The current correspondence policy is stable frame-ID matching. Timestamp and positional matching are not enabled. Metric configuration uses explicit alignment/frame-interval fields and a sorted tuple of named scalar parameters rather than an untyped JSON container.
+
+### Provenance, lifecycle, and boundaries
+
+Provenance facts explicitly state whether a value is available, unavailable, or not captured. Unavailable/not-captured facts require a reason and carry no fabricated value. Runtime, software, backend, dataset schema/import, model/checkpoint, and dependency facts can be recorded when known; stable dataset, adapter, model, and run identities remain typed references.
+
+Experiment lifecycle states are planned, running, completed, partial, failed, and cancelled. Trials additionally distinguish skipped work. Contracts describe state only; transition validation, scheduling, retries, concurrency, and cancellation mechanics belong to future orchestration. Failures remain structured diagnostics and do not erase other trial or metric outcomes.
+
+At the end of Phase 3.8A, contracts and pairwise comparability assessment were implemented without execution, statistical aggregation, registry persistence, API routes, frontend, capability registry, or report exporter. Phase 3.8B now supplies durable definition/plan registry records and digest verification. Trial execution, aggregation, API/frontend, capability plugin discovery, cross-dataset normalization, acceptance-outcome calculation, and policies for comparing partial results remain deferred.
+
+## Phase 3.8B registry and experiment planning
+
+`ApplicationResultStore` advances application state from schema 4 to 5 in one
+transaction. The additive `benchmark_definitions` table preserves each exact
+benchmark ID/version and canonical JSON payload with its SHA-256; a composite
+primary key permits explicit versions but prevents replacement. `benchmark_plans`
+stores immutable plan records by content digest and references the exact
+registered definition version. Existing reconstruction/evaluation rows and
+indexes are not rewritten. Definitions and plans are revalidated on every read:
+the payload must parse, match its registry key, be byte-for-byte canonical, and
+recompute to the stored digest. Conflicting registrations, duplicates, malformed
+payloads, and digest mismatches fail explicitly.
+
+`BenchmarkExperimentPlanner` resolves the exact definition reference, applies
+typed experiment overrides without allowing evaluation overrides to weaken
+definition-level exact-coverage or minimum-correspondence constraints, and
+resolves dataset imports through the catalog's
+deterministically ordered import metadata and read-only `DatasetReader`. A
+single import may be resolved when the variant omitted it; multiple imports
+require an explicit revision. The planner resolves adapter identity and version
+from an injected metadata-only adapter catalog and reads existing adapter
+capabilities/input requirements without calling `execute`. It checks input
+formats/counts, calibration, geometry/artifacts, scale, metric version/alignment,
+coordinate/pose requirements, and provenance. Metric capabilities are queried
+from `MetricEngine` without running metrics.
+
+Plans distinguish `valid`, `valid_with_warnings`, `invalid`, and `not_supported`.
+Plans include exact dataset/model identities, capability snapshots, effective
+configuration, requested metrics, required inputs, acceptance criteria, and a
+canonical plan digest. Acceptance criteria are validated and preserved; frame
+coverage and invalid/failed-trial thresholds are not evaluated as final outcomes. A
+metric threshold must identify a numeric output when multiple outputs share its
+unit. Missing required inputs/provenance do not yield a successful plan.
+
+Planning never calls adapter or metric execution methods. It does not execute
+reconstruction/evaluation, load payload bytes, infer
+unreported capabilities, persist source data, or calculate benchmark statistics.
+The built-in catalog resolver covers current dataset imports and observations;
+custom stores must implement the injected resolution protocol. Runtime plugin
+discovery, output-level support beyond declared metric metadata, execution-time
+input selection, and statistical aggregation remain deferred.
 
 ## 2. Proposed evaluation architecture
 
@@ -360,6 +439,10 @@ A numeric 0 or 1 must never represent missing ground truth.
 
 ## 5. Benchmark architecture
 
+Phase 3.8A implements the definition, experiment, variant, trial, result,
+provenance, and pairwise comparability contracts described above. The aggregate
+and runtime concepts below remain proposals, not implemented behavior.
+
 A benchmark experiment should be an immutable protocol linking but not duplicating:
 
 - benchmark ID and version;
@@ -388,21 +471,12 @@ Runtime/resource measurements require repeated runs and environment declarations
 
 ## 6. Data and result contracts
 
-The following concepts are proposed additive contracts:
+Implemented, reusable contracts:
 
-- `EvaluationRun` — identity, reconstruction/dataset references, status, timestamps, configuration, metric references, and artifacts.
-- `EvaluationConfiguration` — alignment, correspondence, scale, validity, and metric settings.
-- `GroundTruthReference` — immutable dataset ground-truth source and availability/validity status.
-- `PredictionReference` — reconstruction run/artifact/source frame and scale/coordinate declarations.
-- `FrameCorrespondence` — stable matched frame pairs and explicit unmatched/invalid lists.
-- `MetricDefinition` — ID, version, requirements, units, aggregation, and invalid-data policy.
-- `MetricResult` — availability state, valid count, numeric values or unavailable reason, and provenance.
-- `EvaluationReport` — evaluation run, configuration, correspondences, alignments, metric results, and artifact references.
-- `BenchmarkExperiment` — protocol linking datasets, reconstruction runs, evaluation runs, and metric definitions.
-- `BenchmarkResult` — per-run/per-dataset/per-algorithm summaries and incomplete/failure counts.
-
-Reusable existing contracts:
-
+- `EvaluationRequest`, `EvaluationConfiguration`, `GroundTruthReference`, and `PredictionReference`;
+- `FrameCorrespondence`, `FrameCorrespondenceReport`, `EvaluationInputValidationReport`, and `EvaluationReport`;
+- `MetricResult`, `MetricStatus`, `MetricAggregateReport`, and `EvaluationProvenance`;
+- `BenchmarkDefinition`, `BenchmarkDefinitionReference`, `BenchmarkExperiment`, `BenchmarkVariant`, `BenchmarkTrial`, `BenchmarkResult`, and metric-comparability contracts;
 - `DatasetMetadata` and dataset/import identities;
 - `ReconstructionImageSource` and observation/frame IDs;
 - `TimestampAssociation` and clock synchronization;
@@ -411,7 +485,11 @@ Reusable existing contracts:
 - `ScaleStatus`, `CoordinateFrame`, and data provenance;
 - shared reconstruction/artifact storage and run lifecycle.
 
-No proposed contract should copy reconstruction payloads or dataset payload bytes. References and digests should be authoritative.
+Remaining contracts/boundaries include a distinct `EvaluationRun` lifecycle entity,
+versioned metric-definition registry, benchmark persistence, execution records
+beyond the typed trial references, and aggregate result models. No benchmark
+contract copies reconstruction or dataset payload bytes; references and digests
+remain authoritative.
 
 ## 7. Saru compatibility matrix
 

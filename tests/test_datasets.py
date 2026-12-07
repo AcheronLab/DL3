@@ -415,6 +415,27 @@ def test_idempotent_import_does_not_hide_corrupt_payload(tmp_path):
         store.import_package("corrupt-duplicate-001", package)
 
 
+def test_dataset_import_revisions_are_listed_deterministically_and_resolved_exactly(tmp_path):
+    store = DatasetStore(tmp_path / "storage")
+    store.create_dataset("Import revisions", dataset_id="import-revisions-001")
+    with sqlite3.connect(store.database_path) as connection:
+        connection.executemany(
+            "INSERT INTO imports "
+            "(dataset_id, import_id, format_version, observation_count, payload_count, source_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                ("import-revisions-001", "import-b", "1.0", 2, 1, None, "2026-01-02T00:00:00+00:00"),
+                ("import-revisions-001", "import-a", "1.0", 3, 2, None, "2026-01-01T00:00:00+00:00"),
+            ),
+        )
+
+    records = store.list_imports_for_dataset("import-revisions-001")
+
+    assert [record.import_id for record in records] == ["import-a", "import-b"]
+    assert store.get_import("import-revisions-001", "import-b") == records[1]
+    assert store.get_import("import-revisions-001", "missing") is None
+
+
 def test_invalid_contract_manifest_payload_and_json_are_rejected(tmp_path):
     store = DatasetStore(tmp_path / "storage")
     store.create_dataset("Invalid", dataset_id="invalid-001")

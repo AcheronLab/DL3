@@ -156,6 +156,22 @@ class DatasetSummary(ContractModel):
     statistics: DatasetStatistics
 
 
+class DatasetImportMetadata(ContractModel):
+    dataset_id: str
+    import_id: str
+    format_version: str
+    observation_count: int = Field(ge=0)
+    payload_count: int = Field(ge=0)
+    created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def require_timezone_aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("dataset import timestamps must be timezone-aware")
+        return value
+
+
 class CatalogStatistics(ContractModel):
     dataset_count: int
     active_dataset_count: int
