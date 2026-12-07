@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { BenchmarkWorkspace, EvaluationWorkspace } from './ResearchWorkspaces'
 
 type Dataset = {
   dataset_id: string
@@ -114,7 +115,7 @@ type ProcessingRun = {
   }
 }
 
-type Section = 'overview' | 'observations' | 'quality' | 'processing'
+type Section = 'overview' | 'observations' | 'quality' | 'processing' | 'evaluation' | 'benchmarks'
 type QualityProfile =
   | 'general_inspection'
   | 'image_sequence'
@@ -126,6 +127,8 @@ const sections: Array<{ id: Section; label: string }> = [
   { id: 'observations', label: 'Observations' },
   { id: 'quality', label: 'Quality & preflight' },
   { id: 'processing', label: 'Processing results' },
+  { id: 'evaluation', label: 'Evaluation' },
+  { id: 'benchmarks', label: 'Benchmarks' },
 ]
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -524,10 +527,9 @@ export default function App() {
     if (!selectedDatasetId) return
     const imageIds = observations
       .filter((item) => item.kind === 'image_frame')
-      .slice(0, 2)
       .map((item) => item.observation_id)
-    if (imageIds.length !== 2) {
-      setError('Reconstruction preflight requires exactly two image observations.')
+    if (imageIds.length === 0) {
+      setError('Reconstruction preflight requires at least one image observation.')
       return
     }
     const calibrationId = observations.find((item) => item.kind === 'camera_calibration')?.observation_id
@@ -595,7 +597,7 @@ export default function App() {
             </option>
           ))}
         </select>
-        <nav className="primary-nav" aria-label="Dataset navigation">
+        <nav className="primary-nav" aria-label="Main navigation">
           {sections.map((item) => (
             <button
               key={item.id}
@@ -603,7 +605,7 @@ export default function App() {
               className={section === item.id ? 'nav-item active' : 'nav-item'}
               aria-current={section === item.id ? 'page' : undefined}
               onClick={() => setSection(item.id)}
-              disabled={!selectedDatasetId && item.id !== 'overview'}
+              disabled={!selectedDatasetId && !['overview', 'evaluation', 'benchmarks'].includes(item.id)}
             >
               <span className={`nav-icon icon-${item.id}`} aria-hidden="true" />
               {item.label}
@@ -627,7 +629,11 @@ export default function App() {
             <div>
               <p className="eyebrow">DRONE LAB 3.0 / OFFLINE DATA</p>
               <h1>{section === 'overview' ? 'Dataset workspace' : sections.find((item) => item.id === section)?.label}</h1>
-              <p className="lede">Inspect recordings, validate their quality, and run bounded still-image decoding.</p>
+              <p className="lede">{section === 'evaluation'
+                ? 'Validate explicit pose inputs and inspect reproducible metric reports.'
+                : section === 'benchmarks'
+                  ? 'Plan and execute explicit trials, then inspect comparable aggregate groups.'
+                  : 'Inspect recordings, validate their quality, and run bounded still-image decoding.'}</p>
             </div>
             {selectedDataset && (
               <span className="dataset-state">{humanize(selectedDataset.status)}</span>
@@ -638,7 +644,7 @@ export default function App() {
           {notice && <div className="alert alert-success" role="status">{notice}</div>}
           {loading && <div className="loading-line" role="status">Loading dataset…</div>}
 
-          {!selectedDatasetId && !loading && (
+          {!selectedDatasetId && !loading && ['overview', 'observations', 'quality', 'processing'].includes(section) && (
             <section className="empty-workspace">
               <div className="empty-icon" aria-hidden="true">＋</div>
               <h2>Start with a dataset</h2>
@@ -646,6 +652,9 @@ export default function App() {
               <a href="#create-dataset">Create dataset</a>
             </section>
           )}
+
+          {section === 'evaluation' && <EvaluationWorkspace />}
+          {section === 'benchmarks' && <BenchmarkWorkspace />}
 
           {section === 'overview' && (
             <div className="overview-layout">
@@ -862,7 +871,7 @@ export default function App() {
               <p className="panel-copy">Runs verify source hashes, decode supported still images with Pillow, and persist result metadata separately from original dataset payloads.</p>
               <div className="quality-controls">
                 <button className="button button-primary" type="button" onClick={runReconstruction} disabled={Boolean(busyAction)}>
-                  {busyAction === 'reconstruction' ? 'Running reconstruction…' : 'Run two-view reconstruction'}
+                  {busyAction === 'reconstruction' ? 'Running reconstruction…' : 'Run reconstruction'}
                 </button>
               </div>
               {reconstructionRuns.length > 0 && (

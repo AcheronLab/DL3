@@ -1,6 +1,6 @@
 # Phase 3.6 — Model-Independent Reconstruction Architecture
 
-Status: architecture decision. Phase 3.6A adds canonical metadata contracts; no plugin framework or additional reconstruction algorithm is implemented.
+Status: Phase 3.9C generalizes shared reconstruction contracts. No additional reconstruction algorithm is implemented.
 
 ## 1. Current architecture assessment
 
@@ -15,12 +15,13 @@ DRONE LAB has several genuine model-independent foundations:
 - Artifacts are content-addressed, integrity checked, and downloaded only through successful-run metadata.
 - The frontend consumes API reconstruction history and never executes reconstruction logic.
 
-The current implementation is a strong first-stage architecture, but it is not yet a model-independent canonical reconstruction result:
+Phase 3.9C adds additive variable-input and generalized-output contracts:
 
-- `ReconstructionPreflight` always validates exactly two image observations.
-- `SelectedImagePair` and its ordered pair contract are inherited throughout orchestration and the API.
-- `ReconstructionAlgorithm.run(pair)` accepts a two-view type.
-- Successful `ReconstructionRunResult` validation requires a selected pair, exactly two poses, at least one sparse point, and two artifacts.
+- `ReconstructionInputSelection` accepts variable-length image collections; adapter capabilities remain authoritative.
+- `ReconstructionInputCollection` and `ReconstructionObservationReference` provide typed shared inputs.
+- `ReconstructionOutputCollection` declares pose-only, sparse/dense geometry, depth, confidence, mesh, camera trajectory, and mixed outputs.
+- `ReconstructionRunResult` accepts generalized successful outputs or preserves legacy successful two-view validation.
+- `SelectedImagePair` remains a compatibility type used only by the existing exactly-two ORB/SfM adapter.
 - `SfmAlgorithm` owns pixel decoding, source re-reading, feature matching, geometry, quality decisions, pose construction, correspondence construction, and artifact writing.
 - The quality contract is predominantly SfM diagnostics: feature counts, essential-matrix inliers, parallax, homography, and two-image spatial coverage.
 - The PLY and manifest writer is algorithm-adjacent rather than a shared artifact persistence service.
@@ -83,7 +84,9 @@ Artifact persistence is now separated from model/format serialization:
 - `cleanup_unreferenced()` removes only payloads not referenced by a supplied digest set.
 - `ReconstructionArtifactMetadata` is additive and optional for storage reference, run ID, dataset ID, source observation IDs, coordinate frame ID, scale status, and creation provenance.
 
-The ORB/SfM adapter continues to serialize the existing ASCII PLY and JSON manifest. Sfm delegates both payloads to the shared store, preserving PLY bytes and existing download routes while enriching artifact metadata. A failed payload write cleans temporary files, and persistence-failure cleanup removes only unreferenced dataset payloads.
+The ORB/SfM adapter continues to serialize the existing ASCII PLY and JSON manifest. Sfm delegates both payloads to the shared store, preserving PLY bytes and existing download routes while enriching artifact metadata. A failed payload write removes only its temporary file and never deletes shared content-addressed payloads. Artifact metadata carries additive dataset-import, algorithm/model/checkpoint, coordinate/scale, and serializer provenance where available.
+
+The artifact store validates the configured root and dataset identifiers, rejects traversal and symlinks, writes through exclusive temporary files and atomic replacement, and verifies SHA-256 and byte size on retrieval. Malformed metadata and incorrect or missing payloads fail deterministically. Cleanup removes unreferenced artifacts only and does not delete shared payload references still stored by another run.
 
 This phase implements generic storage and metadata for all declared artifact kinds. It does not implement serializer adapters for dense points, depth maps, trajectories, pose graphs, meshes, confidence maps, or diagnostic reports.
 

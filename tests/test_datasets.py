@@ -1,6 +1,7 @@
 import hashlib
 import json
 import sqlite3
+from itertools import islice
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,7 @@ from drone3d.datasets import (
     DatasetConflictError,
     DatasetImportIntegrityError,
     DatasetImportMembershipUnavailableError,
+    DatasetImportNotFoundError,
     DatasetNotFoundError,
     DatasetSchemaError,
     DatasetStorageError,
@@ -228,6 +230,8 @@ def test_import_membership_scopes_readers_and_preserves_shared_payloads(tmp_path
     revision_two = DatasetReader(store, "revision-fixture", import_id=result_two.import_id)
     revision_three = DatasetReader(store, "revision-fixture", import_id=result_three.import_id)
     assert tuple(item.observation_id for item in revision_one.iter_observations(ObservationKind.IMAGE_FRAME)) == ("frame-001",)
+    assert tuple(item.observation_id for item in islice(revision_one.iter_observations(ObservationKind.IMAGE_FRAME), 0, 1)) == ("frame-001",)
+    assert tuple(islice(revision_three.iter_observations(ObservationKind.IMAGE_FRAME), 1, 2)) == ()
     assert tuple(item.observation_id for item in revision_two.iter_observations(ObservationKind.IMAGE_FRAME)) == ("frame-001",)
     assert tuple(item.observation_id for item in revision_three.iter_observations(ObservationKind.IMAGE_FRAME)) == ("frame-002",)
     with pytest.raises(InvalidReaderQueryError, match="observation not found"):
@@ -269,6 +273,40 @@ def test_import_membership_scopes_readers_and_preserves_shared_payloads(tmp_path
         ).fetchone()[0]
     assert shared_memberships == 2
     assert shared_payloads == 1
+
+
+def test_exact_revision_rejects_unknown_missing_membership_and_fingerprint_changes(tmp_path):
+    store = DatasetStore(tmp_path / "integrity-store")
+    store.create_dataset("Integrity", dataset_id="integrity-001")
+    package = tmp_path / "integrity-package"
+    write_package(package)
+    imported = store.import_package("integrity-001", package)
+
+    with pytest.raises(DatasetImportNotFoundError):
+        DatasetReader(store, "integrity-001", import_id="unknown-revision")
+
+    with store._transaction() as connection:
+        connection.execute(
+            "DELETE FROM import_observations WHERE dataset_id=? AND import_id=?",
+            ("integrity-001", imported.import_id),
+        )
+    with pytest.raises(DatasetImportMembershipUnavailableError):
+        store.validate_import_revision("integrity-001", imported.import_id)
+
+    package_two = tmp_path / "integrity-package-two"
+    manifest_two = write_package(package_two)
+    manifest_two = manifest_two.model_copy(update={
+        "source": DatasetSource(source_id="integrity-capture-two", source_type="local"),
+    })
+    (package_two / "manifest.json").write_text(manifest_two.model_dump_json(), encoding="utf-8")
+    imported_two = store.import_package("integrity-001", package_two)
+    with store._transaction() as connection:
+        connection.execute(
+            "UPDATE observations SET record_json='{}' WHERE dataset_id=? AND kind=? AND observation_id=?",
+            ("integrity-001", ObservationKind.IMAGE_FRAME.value, "frame-001"),
+        )
+    with pytest.raises(DatasetImportIntegrityError):
+        store.validate_import_revision("integrity-001", imported_two.import_id)
 
 
 def test_legacy_observations_remain_unscoped_after_catalog_migration(tmp_path):

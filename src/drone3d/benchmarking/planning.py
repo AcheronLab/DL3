@@ -222,6 +222,12 @@ class ReconstructionAdapterCatalog:
             )
         return matches[0]
 
+    def list_adapters(self) -> tuple[ReconstructionAdapterMetadata, ...]:
+        return tuple(
+            self._adapters[key]
+            for key in sorted(self._adapters, key=lambda item: (item[0], item[1] or ""))
+        )
+
 
 class BenchmarkExperimentPlanner:
     """Validate a benchmark experiment without executing reconstruction or metrics."""

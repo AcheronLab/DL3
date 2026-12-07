@@ -187,7 +187,7 @@ def test_schema_v4_to_v6_migration_preserves_reconstruction_and_evaluation_rows(
     }
     assert reopened.get_evaluation("evaluation-v4")["report"]["evaluation_id"] == "evaluation-v4"
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         assert connection.execute(
             "SELECT result_json, legacy_column FROM reconstruction_runs WHERE run_id='legacy-run'"
         ).fetchone() == (legacy_reconstruction_json, "retained")
@@ -284,7 +284,7 @@ def test_schema_v5_to_v6_preserves_definition_and_plan_records(tmp_path):
     assert store.get_benchmark_definition("trajectory", "1.0.0") == definition
     assert store.get_benchmark_plan(plan.plan_sha256) == plan
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         assert connection.execute(
             "SELECT definition_json FROM benchmark_definitions WHERE benchmark_id='trajectory'"
         ).fetchone()[0] == definition_json

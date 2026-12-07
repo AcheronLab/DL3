@@ -20,6 +20,9 @@ from drone3d.contracts import (
     ReconstructionFailureReason,
     ReconstructionGeometryRepresentation,
     ReconstructionMetadata,
+    ReconstructionInputCollection,
+    ReconstructionObservationReference,
+    ReconstructionOutputCollection,
     ReconstructionInputSelection,
     ReconstructionIssue,
     ReconstructionPoseDirection,
@@ -136,17 +139,136 @@ def test_legacy_persisted_reconstruction_run_has_no_fabricated_metadata():
     assert restored.metadata is None
 
 
-def test_reconstruction_selection_requires_exactly_two_distinct_images():
-    with pytest.raises(ValidationError, match="exactly two"):
-        ReconstructionInputSelection(
-            dataset_id="dataset",
-            image_observation_ids=("frame-1",),
+def test_reconstruction_preflight_rejects_revision_mismatch_before_adapter_execution():
+    class TrackingAlgorithm:
+        algorithm_id = "tracking"
+        algorithm_version = "1"
+        adapter_identity = ReconstructionAdapterIdentity("tracking", "Tracking")
+        adapter_capabilities = ReconstructionAdapterCapabilities()
+        adapter_input_requirements = ReconstructionAdapterInputRequirements(
+            minimum_images=2,
+            maximum_images=2,
+            requires_calibration=False,
         )
+
+        def __init__(self):
+            self.executed = False
+
+        def execute(self, _request):
+            self.executed = True
+            raise AssertionError("adapter must not execute for revision mismatch")
+
+    reader = SimpleNamespace(import_id="import-a")
+    algorithm = TrackingAlgorithm()
+    selection = ReconstructionInputSelection(
+        dataset_id="dataset",
+        import_id="import-b",
+        image_observation_ids=("frame-1", "frame-2"),
+    )
+
+    preflight, result = ReconstructionService(reader, algorithm=algorithm).run(selection)
+
+    assert preflight.status.value == "failed"
+    assert preflight.issues[0].reason is ReconstructionFailureReason.DATASET_IMPORT_MISMATCH
+    assert result.status is ReconstructionStatus.FAILED
+    assert algorithm.executed is False
+
+
+def test_reconstruction_selection_supports_variable_images_but_requires_distinct_ids():
+    one_image = ReconstructionInputSelection(
+        dataset_id="dataset",
+        image_observation_ids=("frame-1",),
+    )
+    assert one_image.image_observation_ids == ("frame-1",)
     with pytest.raises(ValidationError, match="distinct"):
         ReconstructionInputSelection(
             dataset_id="dataset",
             image_observation_ids=("frame-1", "frame-1"),
         )
+
+
+def test_generalized_input_collection_accepts_multi_view_observation_references():
+    collection = ReconstructionInputCollection(
+        dataset_id="dataset",
+        import_id="import-a",
+        observations=tuple(
+            ReconstructionObservationReference(
+                dataset_id="dataset",
+                import_id="import-a",
+                observation_kind="image_frame",
+                observation_id=f"frame-{index}",
+            )
+            for index in range(3)
+        ),
+    )
+    assert len(collection.observations) == 3
+
+
+def test_generalized_output_declarations_cover_pose_dense_depth_mesh_and_mixed_results():
+    representations = (
+        ReconstructionGeometryRepresentation.POSE_ONLY,
+        ReconstructionGeometryRepresentation.DENSE_POINT_CLOUD,
+        ReconstructionGeometryRepresentation.DEPTH_MAP,
+        ReconstructionGeometryRepresentation.MESH,
+        ReconstructionGeometryRepresentation.CONFIDENCE_MAP,
+        ReconstructionGeometryRepresentation.MIXED,
+    )
+    outputs = ReconstructionOutputCollection(
+        geometry_representations=representations,
+        artifact_kinds=(
+            ReconstructionArtifactKind.POSE_GRAPH,
+            ReconstructionArtifactKind.DENSE_POINT_CLOUD,
+            ReconstructionArtifactKind.DEPTH_MAP,
+            ReconstructionArtifactKind.MESH,
+            ReconstructionArtifactKind.CONFIDENCE_MAP,
+        ),
+        source_observation_ids=("frame-1", "frame-2", "frame-3"),
+        camera_pose_observation_ids=("frame-1", "frame-2", "frame-3"),
+        scale_status=ScaleStatus.METRIC,
+    )
+    assert outputs.geometry_representations == representations
+
+
+def test_generalized_success_result_does_not_require_two_poses_or_sparse_points():
+    selection = ReconstructionInputSelection(
+        dataset_id="dataset",
+        import_id="import-a",
+        image_observation_ids=("frame-1", "frame-2", "frame-3"),
+    )
+    outputs = ReconstructionOutputCollection(
+        geometry_representations=(ReconstructionGeometryRepresentation.POSE_ONLY,),
+        artifact_kinds=(ReconstructionArtifactKind.POSE_GRAPH,),
+        source_observation_ids=("frame-1", "frame-2", "frame-3"),
+        camera_pose_observation_ids=("frame-1", "frame-2", "frame-3"),
+        scale_status=ScaleStatus.METRIC,
+    )
+    metadata = ReconstructionMetadata(
+        geometry_representations=(ReconstructionGeometryRepresentation.POSE_ONLY,),
+        scale_status=ScaleStatus.METRIC,
+        algorithm=ReconstructionAlgorithmIdentity(
+            algorithm_name="test_pose_adapter",
+            algorithm_version="contract-only",
+        ),
+    )
+    artifact = ReconstructionArtifactMetadata(
+        artifact_id="pose-graph",
+        kind=ReconstructionArtifactKind.POSE_GRAPH,
+        filename="poses.json",
+        media_type="application/json",
+        sha256="a" * 64,
+        size_bytes=1,
+    )
+
+    result = ReconstructionRunResult(
+        dataset_id="dataset",
+        selection=selection,
+        status=ReconstructionStatus.SUCCEEDED,
+        algorithm_id="test_pose_adapter",
+        metadata=metadata,
+        outputs=outputs,
+        artifacts=(artifact,),
+    )
+    assert result.status is ReconstructionStatus.SUCCEEDED
 
 
 def test_unconfigured_algorithm_never_returns_success():
@@ -431,6 +553,65 @@ def test_artifact_store_integrity_size_and_symlink_safety(tmp_path):
         store.retrieve(dataset_id="dataset", sha256=artifact.sha256)
 
 
+def test_artifact_store_rejects_traversal_absolute_paths_and_symlinks(tmp_path):
+    from drone3d.datasets.artifacts import (
+        ArtifactIntegrityError,
+        ArtifactWriteRequest,
+        ReconstructionArtifactStore,
+        UnsafeArtifactPathError,
+    )
+
+    store = ReconstructionArtifactStore(tmp_path / "artifacts")
+    with pytest.raises(UnsafeArtifactPathError):
+        store.persist(
+            dataset_id="../outside",
+            request=ArtifactWriteRequest(
+                kind=ReconstructionArtifactKind.MANIFEST,
+                filename="manifest.json",
+                media_type="application/json",
+                payload=b"{}",
+            ),
+        )
+    with pytest.raises(ArtifactIntegrityError):
+        store.path_for(dataset_id="dataset", sha256="/" * 64)
+
+    artifact = store.persist(
+        dataset_id="dataset",
+        request=ArtifactWriteRequest(
+            kind=ReconstructionArtifactKind.MANIFEST,
+            filename="manifest.json",
+            media_type="application/json",
+            payload=b"{}",
+        ),
+    )
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"outside")
+    path = store.path_for(dataset_id="dataset", sha256=artifact.sha256)
+    path.unlink()
+    path.symlink_to(outside)
+    with pytest.raises(UnsafeArtifactPathError):
+        store.retrieve(dataset_id="dataset", sha256=artifact.sha256)
+
+
+def test_artifact_store_rejects_missing_and_wrong_size(tmp_path):
+    from drone3d.datasets.artifacts import ArtifactIntegrityError, ArtifactWriteRequest, ReconstructionArtifactStore
+
+    store = ReconstructionArtifactStore(tmp_path / "artifacts")
+    artifact = store.persist(
+        dataset_id="dataset",
+        request=ArtifactWriteRequest(
+            kind=ReconstructionArtifactKind.DEPTH_MAP,
+            filename="depth.bin",
+            media_type="application/octet-stream",
+            payload=b"depth",
+        ),
+    )
+    with pytest.raises(FileNotFoundError):
+        store.retrieve(dataset_id="missing", sha256=artifact.sha256)
+    with pytest.raises(ArtifactIntegrityError, match="size verification"):
+        store.retrieve(dataset_id="dataset", sha256=artifact.sha256, expected_size_bytes=99)
+
+
 def test_shared_storage_import_does_not_load_numpy_or_opencv():
     repository_root = os.path.dirname(os.path.dirname(__file__))
     source_root = os.path.join(repository_root, "src")
@@ -565,7 +746,7 @@ def test_reconstruction_run_migrates_application_schema_v2_and_persists(tmp_path
     assert history[0]["result"]["status"] == "not_implemented"
 
     connection = sqlite3.connect(database_path)
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
     connection.close()
 
 

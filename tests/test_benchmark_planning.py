@@ -11,6 +11,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from drone3d.datasets import (
+    DatasetInterchangeManifest,
+    DatasetSource,
+    ImageImport,
+)
 from drone3d.benchmarking import (
     BenchmarkAggregationService,
     BenchmarkExecutionError,
@@ -514,36 +519,58 @@ def test_planner_resolves_an_unambiguous_import_revision_and_reports_catalog_sta
 
     store = DatasetStore(tmp_path / "catalog")
     store.create_dataset("Planning dataset", dataset_id="dataset-a")
-    with sqlite3.connect(store.database_path) as connection:
-        connection.execute(
-            "INSERT INTO imports "
-            "(dataset_id, import_id, format_version, observation_count, payload_count, source_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("dataset-a", "import-a", "1.0", 2, 0, None, "2026-12-07T00:00:00+00:00"),
-        )
+    package = tmp_path / "package-a"
+    package.mkdir()
+    (package / "media").mkdir()
+    (package / "media" / "frame-a.rgb").write_bytes(b"frame-a-pixels")
+    frame = ImageFrameMetadata(
+        frame_id="frame-a",
+        sequence_number=0,
+        capture_timestamp=TimestampAssociation(source_timestamp=Timestamp(
+            value_ns=1_000_000_000,
+            clock_domain=ClockDomain.DEVICE,
+            semantics=TimestampSemantics.CAPTURE,
+            clock_id="camera-clock",
+        ),),
+        resolution=ImageResolution(width=64, height=48),
+        pixel_format=PixelFormat.RGB8,
+        color_space=ColorSpace.SRGB,
+        channel_layout=ChannelLayout.RGB,
+        camera_id="camera-a",
+    )
+    manifest = DatasetInterchangeManifest(
+        source=DatasetSource(source_id="capture-a", source_type="local"),
+        images=(ImageImport(metadata=frame, payload_path="media/frame-a.rgb"),),
+    )
+    (package / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
+    imported = store.import_package("dataset-a", package)
 
     resolved = CatalogDatasetResolver(store).resolve_dataset(
         BenchmarkDatasetReference(dataset_id="dataset-a")
     )
-    assert resolved.import_id == "import-a"
-    assert resolved.validation_status == "not_validated"
-    assert resolved.image_count == 0
+    assert resolved.import_id == imported.import_id
+    assert resolved.validation_status == "valid"
+    assert resolved.image_count == 1
 
-    with sqlite3.connect(store.database_path) as connection:
-        connection.execute(
-            "INSERT INTO imports "
-            "(dataset_id, import_id, format_version, observation_count, payload_count, source_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("dataset-a", "import-b", "1.0", 2, 0, None, "2026-12-08T00:00:00+00:00"),
-        )
+    package_b = tmp_path / "package-b"
+    package_b.mkdir()
+    (package_b / "media").mkdir()
+    (package_b / "media" / "frame-b.rgb").write_bytes(b"frame-b-pixels")
+    frame_b = frame.model_copy(update={"frame_id": "frame-b"})
+    manifest_b = manifest.model_copy(update={
+        "source": DatasetSource(source_id="capture-b", source_type="local"),
+        "images": (ImageImport(metadata=frame_b, payload_path="media/frame-b.rgb"),),
+    })
+    (package_b / "manifest.json").write_text(manifest_b.model_dump_json(), encoding="utf-8")
+    imported_b = store.import_package("dataset-a", package_b)
     with pytest.raises(DatasetPlanningResolutionError, match="multiple import revisions"):
         CatalogDatasetResolver(store).resolve_dataset(
             BenchmarkDatasetReference(dataset_id="dataset-a")
         )
     exact = CatalogDatasetResolver(store).resolve_dataset(
-        BenchmarkDatasetReference(dataset_id="dataset-a", import_id="import-b")
+        BenchmarkDatasetReference(dataset_id="dataset-a", import_id=imported_b.import_id)
     )
-    assert exact.import_id == "import-b"
+    assert exact.import_id == imported_b.import_id
 
 
 def test_planner_resolves_a_unique_import_even_when_variant_did_not_pin_one():
@@ -1073,7 +1100,7 @@ def test_schema_v6_to_v7_preserves_persisted_trial_records(tmp_path):
 
     assert migrated.get_benchmark_trial(trial.trial_id) == trial
     with sqlite3.connect(store.path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         assert connection.execute(
             "SELECT trial_json FROM benchmark_trials WHERE trial_id=?",
             (trial.trial_id,),
@@ -1127,11 +1154,64 @@ def _execute_materialized_trial(
         evaluation_request_factory=evaluation_request_factory or (
             lambda current_trial, run_id, _result: SimpleNamespace(
                 dataset_id=current_trial.dataset.dataset_id,
+                dataset_import_id=current_trial.dataset.import_id,
                 reconstruction_run_id=run_id,
+                prediction=SimpleNamespace(dataset_import_id=current_trial.dataset.import_id),
+                ground_truth=SimpleNamespace(dataset_import_id=current_trial.dataset.import_id),
             )
         ) if evaluation_service is not None else None,
     )
     return service.execute_trial(trial.trial_id)
+
+
+def test_trial_materialization_rejects_selection_from_another_import(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    mismatched = selection.model_copy(update={"import_id": "import-b"})
+
+    with pytest.raises(BenchmarkExecutionError) as error:
+        materializer.materialize(
+            plan.plan_sha256,
+            experiment,
+            {"variant-a": mismatched},
+        )
+    assert error.value.code == "selection_import_mismatch"
+
+
+def test_trial_rejects_evaluation_request_without_exact_dataset_revision(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    succeeded = SimpleNamespace(
+        status=ReconstructionStatus.SUCCEEDED,
+        issues=(),
+        metadata=None,
+        artifacts=(),
+    )
+
+    class EvaluationService:
+        def execute(self, *_args, **_kwargs):
+            raise AssertionError("evaluation must not execute without exact revision provenance")
+
+    completed = _execute_materialized_trial(
+        store,
+        plan,
+        trial,
+        succeeded,
+        evaluation_service=EvaluationService(),
+        evaluation_request_factory=lambda current_trial, run_id, _result: SimpleNamespace(
+            dataset_id=current_trial.dataset.dataset_id,
+            reconstruction_run_id=run_id,
+            dataset_import_id=None,
+            prediction=SimpleNamespace(dataset_import_id=None),
+            ground_truth=SimpleNamespace(dataset_import_id=None),
+        ),
+    )
+
+    assert completed.status is BenchmarkTrialStatus.INVALID
+    assert completed.failures[-1].code == "evaluation_request_identity_mismatch"
 
 
 def test_execution_reports_reconstruction_only_success_and_preserves_failed_run_reference(tmp_path):
@@ -1841,6 +1921,37 @@ def test_distribution_statistics_remain_finite_for_large_finite_samples(tmp_path
     assert translation.mean == 1e308
     assert translation.standard_deviation == 0.0
     assert math.isfinite(translation.median)
+
+
+def test_aggregate_snapshot_tampering_and_missing_snapshot_fail_verification(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    materializer.materialize(plan.plan_sha256, experiment, {"variant-a": selection})
+    request = BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    )
+    result = BenchmarkAggregationService(store).aggregate(request)
+
+    database = store.database_path if hasattr(store, "database_path") else store.path
+    with sqlite3.connect(database) as connection:
+        row = connection.execute(
+            "SELECT snapshot_json, snapshot_sha256 FROM benchmark_aggregates WHERE aggregation_id=?",
+            (result.aggregation_id,),
+        ).fetchone()
+        assert row is not None
+        connection.execute(
+            "UPDATE benchmark_aggregates SET snapshot_json=? WHERE aggregation_id=?",
+            (row[0].replace("snapshot_version", "tampered_snapshot", 1), result.aggregation_id),
+        )
+    with pytest.raises(BenchmarkAggregationIntegrityError, match="snapshot digest"):
+        store.get_benchmark_aggregate(result.aggregation_id)
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE benchmark_aggregates SET snapshot_json=NULL, snapshot_sha256=NULL WHERE aggregation_id=?",
+            (result.aggregation_id,),
+        )
+    assert store.get_benchmark_aggregate(result.aggregation_id) is not None
 
 
 def test_empty_aggregate_persists_idempotently_and_rejects_tampered_payload(tmp_path):

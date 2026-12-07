@@ -162,13 +162,15 @@ Phases 3.8A through 3.8D add model-independent benchmark contracts, a persistent
 definition/plan/trial/aggregate store, deterministic trial execution through
 the existing reconstruction and evaluation services, and descriptive
 aggregation with explicit scientific comparability and acceptance outcomes.
-Trials pin exact plan, dataset revision, adapter/model identity, source frames,
+Reconstruction contracts support variable inputs and typed output declarations; only the existing calibrated two-view ORB/SfM algorithm is implemented. Trials pin exact plan, dataset import revision, adapter/model identity, source frames,
 run references, artifacts, and available provenance. Aggregates preserve
 included and excluded trials, per-metric eligibility, comparability groups,
 statistics, and criterion evidence. Interrupted RUNNING trials become
 outcome-unknown and are not retried; neither execution nor aggregation claims
-exactly-once or crash-atomic behavior. Statistical significance, benchmark
-APIs, and frontend workflows remain deferred. See
+exactly-once or crash-atomic behavior. Phase 3.10A exposes evaluation and
+benchmark lifecycle APIs; ground-truth discovery and metric-required benchmark
+evaluation remain injected capabilities, and frontend workflows remain
+deferred. See
 [docs/EVALUATION_BENCHMARK_ARCHITECTURE.md](docs/EVALUATION_BENCHMARK_ARCHITECTURE.md)
 for the audited domain model and deferred decisions.
 

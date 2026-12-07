@@ -5,6 +5,46 @@ describes local verification, not CI or deployment results.
 Entries are chronological snapshots; later entries supersede earlier status
 and dependency notes where the project changed.
 
+## 2026-12-07 — Phase 3.10A evaluation and benchmark API integration
+
+The local API now exposes evaluation validation/execution/history and benchmark definition registration/retrieval, planning, trial materialization/execution/history, and aggregate creation/retrieval/verification/history. Evaluation reports retain a canonical pose-input snapshot. API tests use temporary stores, synthetic image packages, and test-only adapter metadata; no algorithm is claimed from those fakes.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Focused API/evaluation/benchmark | `poetry run pytest -q tests/test_api_evaluation_benchmark.py tests/test_api.py tests/test_evaluation_core.py tests/test_benchmark_planning.py tests/test_benchmark_registry.py tests/test_benchmark_contracts.py` | Passed: **171 passed**, 1 existing Starlette/httpx deprecation warning. |
+| Full Python suite | `poetry run pytest -q` | Passed: **316 passed**, 1 existing Starlette/httpx deprecation warning. |
+| SQLite migration slice | `poetry run pytest -q tests/test_evaluation_core.py tests/test_benchmark_registry.py tests/test_benchmark_planning.py -k 'migration or schema_v'` | Passed: **11 passed, 82 deselected**. |
+| C++ | `cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure` | Passed: **1/1**. |
+| Frontend production build | `npm run build` | Passed. |
+| Playwright | `npm run test:e2e` | Build passed; browser execution blocked because the Chromium binary is not installed. |
+| Static checks | `poetry check --lock`, `python -m compileall -q src tests`, `git diff --check` | Passed. |
+| Optional dependencies | Import availability check | NumPy/OpenCV/Pillow installed; PyTorch absent. |
+
+## 2026-12-07 — Phase 3.9D artifact integrity and aggregate snapshots
+
+Phase 3.9D hardens reconstruction artifact containment and verification. Artifact paths are validated against a resolved storage root, dataset IDs and digests are checked, payload files reject symlinks, writes use exclusive atomic replacement, and retrieval verifies size and SHA-256. Artifact metadata can retain exact import, algorithm/model/checkpoint, coordinate, scale, and serializer provenance.
+
+Application state schema 8 adds canonical aggregate `snapshot_json` and `snapshot_sha256` columns. Schema 7 rows remain readable with absent snapshots; new aggregates retain the canonical source trial/reconstruction/evaluation snapshot. Tampered or incomplete new snapshots fail independently of mutable source rows.
+
+Verification at Phase 3.9D closure: focused artifact/reconstruction/benchmark/migration suite passed 177 tests; full Python suite passed 310 tests; migration slice passed 11 tests; C++ 1/1 and frontend build passed. Playwright browser execution was blocked by the missing Chromium binary.
+
+## 2026-12-07 — Phase 3.9C reconstruction architecture generalization
+
+Phase 3.9C adds additive variable-length input, typed output collection, generalized successful-run, and adapter capability contracts. Existing ORB/SfM remains the sole implemented reconstruction algorithm and retains its exact two-image and sparse-relative-unknown-scale behavior. Contract-level pose-only, dense, depth, confidence, mesh, and mixed declarations are tested without implementing those algorithms.
+
+Verification: focused reconstruction/evaluation/benchmark suite passed 179 tests; reconstruction/SfM compatibility passed 36 tests; migration slice passed 11 tests; full Python suite passed 307 tests with one existing FastAPI/httpx deprecation warning. Frontend production build passed. C++ smoke test passed 1/1. Playwright build passed but browser execution was blocked because Chromium was not installed.
+
+## 2026-12-07 — Phase 3.9B revision-scoped dataset access
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Revision-focused dataset/reader/reconstruction/benchmark suite | `poetry run pytest -q tests/test_datasets.py tests/test_dataset_processing.py tests/test_reconstruction.py tests/test_benchmark_planning.py tests/test_benchmark_contracts.py` | Passed: **150 passed**. |
+
+This phase adds catalog schema 2, canonical `import_observations` membership,
+exact import reader validation, trial/selection identity guards, and real
+package-import planning coverage. Legacy schema migration preserves observations
+without inventing membership.
+
 ## 2026-12-07 — Phase 3.9A platform architecture and scientific-integrity audit
 
 Scope: read-only audit of dataset/import identity, payload storage, temporal and

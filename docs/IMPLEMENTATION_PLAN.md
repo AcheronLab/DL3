@@ -55,12 +55,13 @@ high-priority architecture work. This audit phase changes documentation only.
 
 | Proposed phase | Focus | Exit evidence |
 | --- | --- | --- |
-| 3.9B | Bind observations and evaluation sources to exact dataset imports | Mixed/stale revision selection is rejected; old catalog data remains readable. |
-| 3.9C | Generalize reconstruction input/result envelopes and verify actual adapter/model identity | Synthetic two-view compatibility plus pose-only and N-image contract tests pass without weakening coordinates or scale. |
-| 3.9D | Harden artifact path containment, atomic promotion, and cleanup | Symlink/traversal/concurrent-write/failure tests prove no outside-root writes or deletion of shared references. |
+| 3.9B | Bind observations and evaluation sources to exact dataset imports | Implemented: catalog schema 2 persists canonical observation/import membership; exact readers, reconstruction preflight/execution, and benchmark trials pin the resolved import. Legacy observations remain explicitly unscoped. |
+| 3.9C | Generalize reconstruction input/result envelopes and verify actual adapter/model identity | Implemented shared variable-input and typed output contracts, generalized success validation, adapter capability declarations, and benchmark actual-identity checks. ORB/SfM remains exactly-two-view and numerically unchanged. |
+| 3.9D | Harden artifact path containment, atomic promotion, and cleanup | Implemented root/dataset/digest containment, symlink rejection, atomic temp placement, retrieval digest/size verification, and shared-payload-safe cleanup. |
 | 3.9E | Persist full aggregate input snapshots and detect provenance conflicts | Historical aggregate digests remain independently verifiable after trial transitions; conflicting provenance cannot pass. |
 | 3.9F | Version metric direction/units, coverage protocol, and evaluation correspondence integrity | Legacy metrics load with explicit unknown direction; incompatible protocols never group. |
-| 3.10A/3.10B | Add evaluation/benchmark APIs, deployment authorization design, then frontend workflows | End-to-end user tests cover definition through aggregate retrieval and preserve exclusions/evidence. |
+| 3.10A | Integrate evaluation and benchmark lifecycle APIs | Implemented local typed routes for evaluation validation/execution/history, immutable definition registry, planning, trial materialization/execution/history, and aggregate create/retrieve/verify/history. Ground-truth discovery and metric-required benchmark evaluation remain injected. |
+| 3.10B | Add evaluation and benchmark frontend workflows | Deferred; current React application remains dataset/reconstruction focused. |
 | 3.11 | Establish synthetic scalability and concurrency envelopes | Reproducible bounded-memory, latency, and SQLite contention reports; no real-world accuracy claims. |
 
 Saru remains a separate project. Any future integration requires a versioned
@@ -143,8 +144,8 @@ Acceptance outcomes are separate from aggregation success and retain each typed
 criterion and evidence. Missing or unresolved evidence is indeterminate rather
 than a pass; metric threshold rules use the aggregate mean with no unit
 conversion. SQLite verifies immutable canonical payloads and exact plan/trial/
-run/report references. Benchmark API/frontend, ranking, and inferential
-statistics remain deferred.
+run/report references. Phase 3.10A now exposes the API lifecycle; frontend,
+ranking, and inferential statistics remain deferred.
 
 ## Phase 3.8A model-independent benchmark architecture and contracts
 

@@ -1,4 +1,4 @@
-"""Strict contracts for calibrated sparse two-view reconstruction."""
+"""Reconstruction contracts for legacy two-view and generalized adapters."""
 
 from enum import Enum
 from math import isclose, isfinite
@@ -97,13 +97,51 @@ class ReconstructionFailureReason(str, Enum):
     TERMINAL_STATE_PERSISTENCE_FAILED = "terminal_state_persistence_failed"
 
 
+class ReconstructionObservationReference(ContractModel):
+    """Typed reference to one observation used as reconstruction input."""
+
+    dataset_id: str = Field(min_length=1)
+    import_id: str | None = None
+    observation_kind: Literal[
+        "image_frame", "camera_calibration", "imu_sample", "imu_batch", "camera_pose", "other"
+    ]
+    observation_id: str = Field(min_length=1)
+    payload_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class ReconstructionInputCollection(ContractModel):
+    """Ordered collection of observations supplied to a reconstruction adapter."""
+
+    dataset_id: str = Field(min_length=1)
+    import_id: str | None = None
+    observations: tuple[ReconstructionObservationReference, ...]
+    calibration_observation_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_collection(self) -> "ReconstructionInputCollection":
+        if not self.observations:
+            raise ValueError("reconstruction input collection cannot be empty")
+        identities = {
+            (item.dataset_id, item.import_id, item.observation_kind, item.observation_id)
+            for item in self.observations
+        }
+        if len(identities) != len(self.observations):
+            raise ValueError("reconstruction input observations must be distinct")
+        if any(item.dataset_id != self.dataset_id for item in self.observations):
+            raise ValueError("reconstruction inputs must belong to one dataset")
+        if any(item.import_id != self.import_id for item in self.observations):
+            raise ValueError("reconstruction inputs must belong to one dataset import")
+        return self
+
+
 class ReconstructionInputSelection(ContractModel):
-    """Dataset-local selection; image IDs are requested as an ordered pair."""
+    """Dataset-local selection for one or more reconstruction observations."""
 
     dataset_id: str = Field(min_length=1)
     import_id: str | None = None
     image_observation_ids: tuple[str, ...]
     calibration_observation_id: str | None = None
+    observations: tuple[ReconstructionObservationReference, ...] = ()
 
     @field_validator("dataset_id", "import_id", "calibration_observation_id")
     @classmethod
@@ -115,11 +153,11 @@ class ReconstructionInputSelection(ContractModel):
     @field_validator("image_observation_ids")
     @classmethod
     def validate_image_identifiers(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if len(value) != 2:
-            raise ValueError("reconstruction requires exactly two image observations")
+        if not value:
+            raise ValueError("reconstruction requires at least one image observation")
         if any(not identifier.strip() for identifier in value):
             raise ValueError("reconstruction identifiers cannot be blank")
-        if value[0] == value[1]:
+        if len(set(value)) != len(value):
             raise ValueError("reconstruction image observations must be distinct")
         return value
 
@@ -266,10 +304,13 @@ class SparseReconstructionPoint(ContractModel):
 
 
 class ReconstructionGeometryRepresentation(str, Enum):
+    POSE_ONLY = "pose_only"
     SPARSE_POINT_CLOUD = "sparse_point_cloud"
     DENSE_POINT_CLOUD = "dense_point_cloud"
     DEPTH_MAP = "depth_map"
     CAMERA_TRAJECTORY = "camera_trajectory"
+    CONFIDENCE_MAP = "confidence_map"
+    MESH = "mesh"
     MIXED = "mixed"
     OTHER = "other"
 
@@ -426,6 +467,33 @@ class ReconstructionArtifactKind(str, Enum):
     OTHER = "other"
 
 
+class ReconstructionOutputCollection(ContractModel):
+    """Typed declarations for geometry and artifact outputs in a reconstruction run."""
+
+    geometry_representations: tuple[ReconstructionGeometryRepresentation, ...]
+    artifact_kinds: tuple[ReconstructionArtifactKind, ...] = ()
+    source_observation_ids: tuple[str, ...] = ()
+    camera_pose_observation_ids: tuple[str, ...] = ()
+    coordinate: ReconstructionCoordinateSemantics | None = None
+    scale_status: ScaleStatus | None = None
+
+    @field_validator("geometry_representations")
+    @classmethod
+    def require_unique_representations(cls, value: tuple[ReconstructionGeometryRepresentation, ...]) -> tuple[ReconstructionGeometryRepresentation, ...]:
+        if not value:
+            raise ValueError("reconstruction output collection requires at least one geometry representation")
+        if len(set(value)) != len(value):
+            raise ValueError("reconstruction geometry representations must be unique")
+        return value
+
+    @field_validator("artifact_kinds")
+    @classmethod
+    def require_unique_artifact_kinds(cls, value: tuple[ReconstructionArtifactKind, ...]) -> tuple[ReconstructionArtifactKind, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("reconstruction artifact kinds must be unique")
+        return value
+
+
 class ReconstructionArtifactMetadata(ContractModel):
     artifact_id: str = Field(min_length=1)
     kind: ReconstructionArtifactKind
@@ -440,6 +508,14 @@ class ReconstructionArtifactMetadata(ContractModel):
     coordinate_frame_id: str | None = None
     scale_status: ScaleStatus | None = None
     creation_provenance: dict[str, object] = Field(default_factory=dict)
+    dataset_import_id: str | None = None
+    algorithm_id: str | None = None
+    algorithm_version: str | None = None
+    model_name: str | None = None
+    model_version: str | None = None
+    checkpoint_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    serializer_format: str | None = None
+    serializer_version: str | None = None
 
 
 class ReconstructionIssue(ContractModel):
@@ -458,8 +534,8 @@ class ReconstructionPreflightResult(ContractModel):
     @model_validator(mode="after")
     def validate_preflight_state(self) -> "ReconstructionPreflightResult":
         if self.status is ReconstructionPreflightStatus.READY:
-            if self.selected_pair is None or self.issues:
-                raise ValueError("ready preflight requires a selected pair and no issues")
+            if not self.sources or self.issues:
+                raise ValueError("ready preflight requires sources and no issues")
         elif self.selected_pair is not None or not self.issues:
             raise ValueError("non-ready preflight requires issues and no selected pair")
         return self
@@ -479,6 +555,7 @@ class ReconstructionRunResult(ContractModel):
     coordinate_frame: ReconstructionCoordinateFrame | None = None
     camera_poses: tuple[RelativeCameraPose, ...] = ()
     correspondences: tuple[FeatureCorrespondence, ...] = ()
+    outputs: ReconstructionOutputCollection | None = None
     points: tuple[SparseReconstructionPoint, ...] = ()
     quality: ReconstructionQuality | None = None
     metadata: ReconstructionMetadata | None = None
@@ -505,28 +582,31 @@ class ReconstructionRunResult(ContractModel):
                 ):
                     raise ValueError("metric reconstruction metadata cannot use relative_unknown coordinate units")
         if self.status is ReconstructionStatus.SUCCEEDED:
-            if (
-                self.selected_pair is None
-                or self.coordinate_frame is None
-                or len(self.camera_poses) != 2
-                or not self.points
-                or not self.artifacts
-                or self.issues
-            ):
-                raise ValueError("successful reconstruction requires geometry and artifacts")
-            expected_ids = (
-                self.selected_pair.first.observation_id,
-                self.selected_pair.second.observation_id,
-            )
-            if tuple(pose.observation_id for pose in self.camera_poses) != expected_ids:
-                raise ValueError("camera poses must follow the selected image order")
-            if self.coordinate_frame.origin_observation_id != expected_ids[0]:
-                raise ValueError("local frame origin must be the first selected camera")
-            if any(
-                pose.translation_scale != "unknown_relative"
-                for pose in self.camera_poses
-            ):
-                raise ValueError("camera translations must retain unknown relative scale")
+            if self.outputs is not None:
+                if self.metadata is None or not self.artifacts or self.issues:
+                    raise ValueError("generalized successful reconstruction requires metadata, artifacts, and no issues")
+                if tuple(self.metadata.geometry_representations) != self.outputs.geometry_representations:
+                    raise ValueError("output declarations must match reconstruction metadata")
+            else:
+                if (
+                    self.selected_pair is None
+                    or self.coordinate_frame is None
+                    or len(self.camera_poses) != 2
+                    or not self.points
+                    or not self.artifacts
+                    or self.issues
+                ):
+                    raise ValueError("legacy successful reconstruction requires a pair, two poses, points, and artifacts")
+                expected_ids = (
+                    self.selected_pair.first.observation_id,
+                    self.selected_pair.second.observation_id,
+                )
+                if tuple(pose.observation_id for pose in self.camera_poses) != expected_ids:
+                    raise ValueError("camera poses must follow the selected image order")
+                if self.coordinate_frame.origin_observation_id != expected_ids[0]:
+                    raise ValueError("local frame origin must be the first selected camera")
+                if any(pose.translation_scale != "unknown_relative" for pose in self.camera_poses):
+                    raise ValueError("camera translations must retain unknown relative scale")
         elif self.coordinate_frame is not None or self.camera_poses or self.points or self.artifacts:
             raise ValueError("non-successful runs cannot contain reconstruction artifacts")
         if self.status in {

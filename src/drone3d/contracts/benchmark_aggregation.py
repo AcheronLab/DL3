@@ -494,6 +494,46 @@ def benchmark_aggregation_identity(
     return f"aggregation-{digest}"
 
 
+def benchmark_aggregation_input_snapshot(
+    plan_sha256: str,
+    trials: Sequence[object],
+    evaluation_reports_by_trial: Mapping[str, object | None],
+    reconstruction_results_by_trial: Mapping[str, object | None],
+) -> str:
+    def serialize(value: object) -> object:
+        if isinstance(value, Enum):
+            return value.value
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if isinstance(value, float) and not math.isfinite(value):
+            return {"non_finite_float": repr(value)}
+        dump = getattr(value, "model_dump", None)
+        if dump is not None:
+            return serialize(dump(mode="json"))
+        if isinstance(value, Mapping):
+            return {key: serialize(item) for key, item in value.items()}
+        if isinstance(value, (tuple, list)):
+            return [serialize(item) for item in value]
+        if hasattr(value, "__dict__"):
+            return serialize(vars(value))
+        return value
+
+    snapshot = {
+        "snapshot_version": "1.0",
+        "plan_sha256": plan_sha256,
+        "trials": [serialize(item) for item in sorted(trials, key=lambda trial: trial.trial_id)],
+        "evaluation_reports": [
+            (trial_id, serialize(evaluation_reports_by_trial.get(trial_id)))
+            for trial_id in sorted(evaluation_reports_by_trial)
+        ],
+        "reconstruction_results": [
+            (trial_id, serialize(reconstruction_results_by_trial.get(trial_id)))
+            for trial_id in sorted(reconstruction_results_by_trial)
+        ],
+    }
+    return json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
 def benchmark_aggregation_inputs_sha256(
     plan_sha256: str,
     trials: Sequence[object],

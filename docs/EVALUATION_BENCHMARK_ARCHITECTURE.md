@@ -1,6 +1,45 @@
 # DRONE LAB 3.0 — Evaluation and Benchmark Architecture
 
-Status: dependency-free evaluation orchestration, Phase 3.8A benchmark contracts, Phase 3.8B definition registry/planning, Phase 3.8C trial execution/persistence, and Phase 3.8D aggregation/comparability are implemented. Benchmark APIs and frontend workflows remain deferred.
+Status: evaluation orchestration, benchmark registry/planning/trial/aggregation services, and the Phase 3.10A local API lifecycle are implemented. The frontend remains dataset/reconstruction focused.
+
+## Phase 3.10A API
+
+The API uses the existing `EvaluationOrchestrationService`, `BenchmarkExperimentPlanner`, `BenchmarkTrialMaterializer`, `BenchmarkTrialExecutionService`, `BenchmarkAggregationService`, and `ApplicationResultStore`. Handlers validate API identity and persistence boundaries; metric and aggregate math remain in the existing services.
+
+| Method and path | Operation |
+| --- | --- |
+| `POST /api/evaluations/validate` | Validate request semantics, revision references, stable frame correspondence, and supplied pose collections without persistence or metric execution. |
+| `POST /api/evaluations` | Execute requested metrics and persist an immutable report plus the canonical typed pose-input snapshot and SHA-256. Invalid/partial/unsupported outcomes are returned as reports. |
+| `GET /api/evaluations?dataset_id=&limit=&offset=` | List evaluation history in stable `(created_at, evaluation_id)` order. |
+| `GET /api/evaluations/{evaluation_id}` | Retrieve a stored report; input snapshot validation runs during deserialization. |
+| `POST /api/benchmarks/definitions` | Register an immutable definition; duplicate identity/version is a `409`; response includes its exact reference and digest. |
+| `GET /api/benchmarks/definitions` | Paginated registry listing with exact references and recomputed digests. |
+| `GET /api/benchmarks/definitions/{benchmark_id}/{version}` | Retrieve the digest-verified definition and exact reference envelope. |
+| `POST /api/benchmarks/plans` | Resolve and persist a plan; planning does not execute reconstruction or evaluation. |
+| `GET /api/benchmarks/plans` and `GET /api/benchmarks/plans/{plan_sha256}` | Paginated plan history and exact plan retrieval. |
+| `POST /api/benchmarks/trials` | Materialize trials using the persisted plan, original experiment, and explicit revision-pinned selections. |
+| `POST /api/benchmarks/trials/{trial_id}/execute` | Explicitly execute a pending trial; outcome-unknown records are not retried. |
+| `GET /api/benchmarks/trials` and `GET /api/benchmarks/trials/{trial_id}` | Paginated trial history and status/failure retrieval. |
+| `POST /api/benchmarks/aggregates` | Aggregate using the persisted service and retain the schema-8 immutable input snapshot. |
+| `GET /api/benchmarks/aggregates/{aggregation_id}` | Retrieve and verify the aggregate and snapshot. |
+| `POST /api/benchmarks/aggregates/{aggregation_id}/verify` | Explicit integrity verification. |
+| `GET /api/benchmarks/experiments/{experiment_id}/aggregates` | Paginated aggregate history. |
+
+Evaluation JSON uses an `EvaluationExecutionRequest` envelope: `request` is the canonical `EvaluationRequest`; `metric_ids`, `prediction_poses`, `ground_truth_poses`, and optional per-metric `metric_configuration` provide the explicit evaluation inputs. For this API path, `prediction.trajectory_source` must be `inline_trajectory`; artifact-backed trajectory decoding is not implemented. Pose inputs are caller-supplied, retained in `EvaluationReport.input_snapshot`, and hash-checked. The API verifies that the referenced reconstruction succeeded, matches the exact dataset/import, and declares the requested prediction frame IDs. It does not infer pose arrays from artifacts or convert coordinate systems. Ground-truth discovery remains caller-owned; missing or inconsistent identities fail explicitly.
+
+Example outline:
+
+```json
+{
+  "request": {"evaluation_id":"eval-1","dataset_id":"drive-1","dataset_import_id":"<exact-import>","reconstruction_run_id":"<run-id>","ground_truth":{},"prediction":{}},
+  "metric_ids": ["ate"],
+  "prediction_poses": [],
+  "ground_truth_poses": [],
+  "metric_configuration": {"ate":{"alignment":"se3"}}
+}
+```
+
+Benchmark execution uses the default registered ORB/SfM adapter or an adapter catalog explicitly injected by an embedding application. Unknown adapters and unsupported metric capabilities remain explicit planner/metric outcomes. Metric-required trial execution requires an injected evaluation service and request factory; without them the trial is invalid rather than silently considered evaluated. Execution is synchronous and local; there is no scheduler, cancellation, authentication, or automatic retry. Mutating execution operations use POST; GET routes only read persisted state and verify its integrity. Validation errors return `422`, missing resources `404`, identity/state conflicts `409`, and successful creation `201`.
 
 ## 1. Current implementation inventory
 
@@ -124,7 +163,7 @@ Provenance facts explicitly state whether a value is available, unavailable, or 
 
 Experiment lifecycle states are planned, running, completed, partial, failed, and cancelled. Trial transitions are validated: materialized PENDING trials may start once, RUNNING trials end in an explicit terminal state, and terminal records cannot be changed. There is no automatic retry; any future retry must use a distinct trial/attempt identity. Failures remain structured diagnostics and do not erase successful earlier-stage references.
 
-At the end of Phase 3.8A, contracts and pairwise comparability assessment were implemented without execution or persistence. Phase 3.8B supplies durable definition/plan registry records and digest verification. Phase 3.8C adds persisted trial execution and shared reconstruction/evaluation orchestration. Phase 3.8D adds persisted descriptive aggregation and acceptance outcomes. Benchmark API/frontend, capability plugin discovery, cross-dataset normalization, statistical significance, and policies for combining incomparable groups remain deferred.
+At the end of Phase 3.8A, contracts and pairwise comparability assessment were implemented without execution or persistence. Phase 3.8B supplies durable definition/plan registry records and digest verification. Phase 3.8C adds persisted trial execution and shared reconstruction/evaluation orchestration. Phase 3.8D adds persisted descriptive aggregation and acceptance outcomes. Phase 3.10A adds local evaluation and benchmark APIs. Frontend workflows, capability plugin discovery, cross-dataset normalization, statistical significance, and policies for combining incomparable groups remain deferred.
 
 ## Phase 3.8B registry and experiment planning
 
@@ -145,7 +184,10 @@ definition-level exact-coverage or minimum-correspondence constraints, and
 resolves dataset imports through the catalog's
 deterministically ordered import metadata and read-only `DatasetReader`. A
 single import may be resolved when the variant omitted it; multiple imports
-require an explicit revision. The planner resolves adapter identity and version
+require an explicit revision. The resolved import is persisted in the plan and
+trial; exact readers and reconstruction/evaluation sources stay within that
+membership. Missing, altered, or inconsistent revisions fail instead of falling
+back to dataset-wide observations. Reconstruction outputs are handled through typed geometry declarations; no sparse cloud or two-pose shape is assumed. The planner resolves adapter identity and version
 from an injected metadata-only adapter catalog and reads existing adapter
 capabilities/input requirements without calling `execute`. It checks input
 formats/counts, calibration, geometry/artifacts, scale, metric version/alignment,
@@ -165,8 +207,9 @@ reconstruction/evaluation, load payload bytes, infer
 unreported capabilities, persist source data, or calculate benchmark statistics.
 The built-in catalog resolver covers current dataset imports and observations;
 custom stores must implement the injected resolution protocol. Runtime plugin
-discovery, output-level support beyond declared metric metadata, execution-time
-input selection, and statistical aggregation remain deferred.
+discovery, output-level support beyond declared metric metadata, and statistical
+aggregation remain deferred. The Phase 3.10A API accepts explicit input selections
+for materialization and does not infer a selection from dataset-wide state.
 
 ## Phase 3.8C trial materialization and execution
 

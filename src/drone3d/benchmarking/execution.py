@@ -476,9 +476,13 @@ class CatalogReconstructionExecutionFactory:
         if reader_factory is None:
             raise BenchmarkExecutionError("dataset_reader_unavailable", "Dataset resolver cannot create a reader.")
         from drone3d.datasets.reconstruction import ReconstructionExecutionService
+        reader = reader_factory(trial.dataset.dataset_id, trial.dataset.import_id)
+        create_for_reader = getattr(adapter, "create_for_reader", None)
+        if callable(create_for_reader):
+            adapter = create_for_reader(reader, self.decoder, self.artifact_root)
 
         return ReconstructionExecutionService(
-            reader_factory(trial.dataset.dataset_id, trial.dataset.import_id),
+            reader,
             self.state_store,
             decoder=self.decoder,
             algorithm=adapter,
@@ -524,6 +528,35 @@ class BenchmarkTrialExecutionService:
                 (BenchmarkDiagnostic(
                     code="plan_integrity_failure",
                     message="Persisted plan is unavailable or altered.",
+                    severity=BenchmarkDiagnosticSeverity.ERROR,
+                ),),
+            )
+        planned_variant = next(
+            (item for item in plan.variants if item.variant_id == trial.variant_id),
+            None,
+        )
+        if planned_variant is None:
+            return self._finish_failure(
+                trial,
+                BenchmarkTrialStatus.INVALID,
+                (BenchmarkDiagnostic(
+                    code="trial_variant_mismatch",
+                    message="The trial variant is absent from its persisted plan.",
+                    severity=BenchmarkDiagnosticSeverity.ERROR,
+                ),),
+            )
+        if (
+            trial.dataset.dataset_id != planned_variant.resolved_dataset.dataset_id
+            or trial.dataset.import_id != planned_variant.resolved_dataset.import_id
+            or trial.input_selection.dataset_id != trial.dataset.dataset_id
+            or trial.input_selection.import_id != trial.dataset.import_id
+        ):
+            return self._finish_failure(
+                trial,
+                BenchmarkTrialStatus.INVALID,
+                (BenchmarkDiagnostic(
+                    code="trial_revision_mismatch",
+                    message="The trial or input selection does not preserve the plan's exact dataset revision.",
                     severity=BenchmarkDiagnosticSeverity.ERROR,
                 ),),
             )
@@ -653,6 +686,51 @@ class BenchmarkTrialExecutionService:
 
         plan = self.plan_store.get_benchmark_plan(trial.plan_sha256)
         planned_variant = next(item for item in plan.variants if item.variant_id == trial.variant_id)
+
+        actual_metadata = getattr(reconstruction_result, "metadata", None)
+        actual_identity = getattr(actual_metadata, "algorithm", None)
+        actual_algorithm_id = getattr(reconstruction_result, "algorithm_id", None)
+        actual_algorithm_version = getattr(reconstruction_result, "algorithm_version", None)
+        identity_mismatches: list[str] = []
+        if actual_algorithm_id is not None and actual_algorithm_id != planned_variant.adapter.adapter_id:
+            identity_mismatches.append("adapter_id")
+        if (
+            planned_variant.adapter.version is not None
+            and actual_algorithm_version is not None
+            and actual_algorithm_version != planned_variant.adapter.version
+        ):
+            identity_mismatches.append("adapter_version")
+        if actual_identity is not None:
+            planned_model = planned_variant.effective_model_identity
+            if actual_identity.algorithm_name != planned_model.algorithm_name:
+                identity_mismatches.append("algorithm_name")
+            if planned_model.algorithm_version is not None and actual_identity.algorithm_version != planned_model.algorithm_version:
+                identity_mismatches.append("algorithm_version")
+            if planned_model.model_name is not None and actual_identity.model_name != planned_model.model_name:
+                identity_mismatches.append("model_name")
+            if planned_model.model_version is not None and actual_identity.model_version != planned_model.model_version:
+                identity_mismatches.append("model_version")
+            if planned_model.checkpoint_sha256 is not None and actual_identity.checkpoint_sha256 != planned_model.checkpoint_sha256:
+                identity_mismatches.append("checkpoint_sha256")
+            actual_geometry = getattr(actual_metadata, "geometry_representations", ())
+            unsupported_geometry = tuple(
+                representation.value
+                for representation in actual_geometry
+                if representation not in planned_variant.adapter.geometry_representations
+            )
+            if unsupported_geometry:
+                identity_mismatches.append("geometry_representations(" + ",".join(unsupported_geometry) + ")")
+        if identity_mismatches:
+            return self._finish_failure(
+                trial,
+                BenchmarkTrialStatus.INVALID,
+                (BenchmarkDiagnostic(
+                    code="reconstruction_identity_mismatch",
+                    message="Actual reconstruction identity differs from the persisted plan: " + ", ".join(identity_mismatches),
+                    severity=BenchmarkDiagnosticSeverity.ERROR,
+                ),),
+            )
+
         artifact_references = tuple(
             BenchmarkArtifactReference(
                 kind=artifact.kind,
@@ -714,12 +792,20 @@ class BenchmarkTrialExecutionService:
                     expected_status=BenchmarkTrialStatus.RUNNING,
                 )
             else:
+                request_import_id = getattr(request, "dataset_import_id", None)
+                prediction = getattr(request, "prediction", None)
+                ground_truth = getattr(request, "ground_truth", None)
+                prediction_import_id = getattr(prediction, "dataset_import_id", None)
+                ground_truth_import_id = getattr(ground_truth, "dataset_import_id", None)
                 if (
                     request.dataset_id != trial.dataset.dataset_id
                     or request.reconstruction_run_id != reconstruction_run_id
-                    or request.dataset_import_id != trial.dataset.import_id
-                    or request.prediction.dataset_import_id != trial.dataset.import_id
-                    or request.ground_truth.dataset_import_id != trial.dataset.import_id
+                    or request_import_id is None
+                    or request_import_id != trial.dataset.import_id
+                    or prediction_import_id is None
+                    or prediction_import_id != trial.dataset.import_id
+                    or ground_truth_import_id is None
+                    or ground_truth_import_id != trial.dataset.import_id
                 ):
                     return self._finish_failure(
                         trial,

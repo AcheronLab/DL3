@@ -961,7 +961,6 @@ class SfmAlgorithm:
         ply_bytes = ("\n".join(lines) + "\n").encode("utf-8")
 
         artifacts: list[ReconstructionArtifactMetadata] = []
-        newly_created: list[object] = []
         try:
             for kind, filename, media_type, payload in (
                 (ReconstructionArtifactKind.MANIFEST, "manifest.json", "application/json", manifest_bytes),
@@ -974,19 +973,18 @@ class SfmAlgorithm:
                     source_observation_ids=(pair.first.observation_id, pair.second.observation_id),
                     coordinate_frame_id=coordinate_frame.frame_id,
                     scale_status=ScaleStatus.UNKNOWN,
+                    dataset_import_id=pair.first.import_id,
+                    algorithm_id=ALGORITHM_ID,
+                    algorithm_version=algorithm_version,
+                    serializer_format="json" if kind is ReconstructionArtifactKind.MANIFEST else "ply",
+                    serializer_version="sfm_manifest_v1" if kind is ReconstructionArtifactKind.MANIFEST else "ascii_ply_1.0",
                     creation_provenance={
                         "algorithm_id": algorithm_id,
                         "algorithm_version": algorithm_version,
                         "serializer": "sfm_manifest_v1" if kind is ReconstructionArtifactKind.MANIFEST else "ascii_ply_1.0",
                     },
                 )
-                newly_created.append(artifact_store.path_for(
-                    dataset_id=pair.first.dataset_id,
-                    sha256=artifact.sha256,
-                ))
                 artifacts.append(artifact)
         except Exception:
-            for path in newly_created:
-                path.unlink(missing_ok=True)
             raise
         return tuple(artifacts)

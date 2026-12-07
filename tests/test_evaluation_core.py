@@ -647,7 +647,7 @@ def test_evaluation_schema_migrations_preserve_legacy_reconstruction_records(tmp
     store = ApplicationResultStore(database_path)
     ApplicationResultStore(database_path)
     with sqlite3.connect(database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         current_schema = connection.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master "
             "WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY type, name"
@@ -795,7 +795,7 @@ def test_evaluation_schema_migration_round_trip_history_and_terminal_immutabilit
     connection.close()
 
     store = ApplicationResultStore(database_path)
-    assert sqlite3.connect(database_path).execute("PRAGMA user_version").fetchone()[0] == 7
+    assert sqlite3.connect(database_path).execute("PRAGMA user_version").fetchone()[0] == 8
 
     def report_for(evaluation_id, status):
         request = _request(prediction_ids=("a", "b"), ground_truth_ids=("a", "b")).model_copy(

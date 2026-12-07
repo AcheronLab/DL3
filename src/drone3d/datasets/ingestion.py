@@ -103,8 +103,9 @@ def import_package(store: DatasetStore, dataset_id: str, package_root: Path) -> 
                     "WHERE dataset_id=? AND import_id=? ORDER BY kind, observation_id",
                     (dataset_id, import_id),
                 ).fetchall()
-                if membership and {
-                    (row["kind"], row["observation_id"]) for row in membership
+                if {
+                    (row["kind"], row["observation_id"])
+                    for row in membership
                 } != {
                     (item.kind.value, item.observation_id) for item in prepared
                 }:

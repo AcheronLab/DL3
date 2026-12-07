@@ -118,6 +118,10 @@ class BenchmarkAdapterCapabilitySnapshot(FrozenContractModel):
     maximum_images: int | None = Field(default=None, ge=1)
     requires_calibration: bool
     supported_image_formats: tuple[str, ...]
+    required_observation_types: tuple[str, ...] = ()
+    supported_backends: tuple[str, ...] = ()
+    resource_requirements: dict[str, object] = Field(default_factory=dict)
+    execution_constraints: dict[str, object] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_capabilities(self) -> "BenchmarkAdapterCapabilitySnapshot":

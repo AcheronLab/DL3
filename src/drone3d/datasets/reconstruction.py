@@ -15,6 +15,8 @@ from drone3d.contracts.reconstruction import (
     ReconstructionArtifactKind,
     ReconstructionImageSource,
     ReconstructionInputSelection,
+    ReconstructionInputCollection,
+    ReconstructionObservationReference,
     ReconstructionGeometryRepresentation,
     ReconstructionIssue,
     ReconstructionPreflightResult,
@@ -52,6 +54,10 @@ class ReconstructionAdapterCapabilities:
     geometry_representations: tuple[ReconstructionGeometryRepresentation, ...] = ()
     output_artifact_kinds: tuple[ReconstructionArtifactKind, ...] = ()
     supported_scale_statuses: tuple[ScaleStatus, ...] = ()
+    required_observation_types: tuple[str, ...] = ()
+    supported_backends: tuple[str, ...] = ()
+    resource_requirements: dict[str, object] | None = None
+    execution_constraints: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +73,7 @@ class ReconstructionAdapterRequest:
     selection: ReconstructionInputSelection
     sources: tuple[ReconstructionImageSource, ...]
     selected_pair: SelectedImagePair | None = None
+    inputs: ReconstructionInputCollection | None = None
     run_id: str | None = None
 
 
@@ -122,7 +129,7 @@ class NotImplementedReconstructionAlgorithm:
             dataset_id=pair.first.dataset_id,
             selection=ReconstructionInputSelection(
                 dataset_id=pair.first.dataset_id,
-                import_id=pair.first.import_id,
+                import_id=getattr(pair.first, "import_id", None),
                 image_observation_ids=(pair.first.observation_id, pair.second.observation_id),
                 calibration_observation_id=pair.calibration_observation_id,
             ),
@@ -172,7 +179,7 @@ class UnavailableReconstructionAdapter:
         return self.execute(ReconstructionAdapterRequest(
             selection=ReconstructionInputSelection(
                 dataset_id=pair.dataset_id if hasattr(pair, "dataset_id") else pair.first.dataset_id,
-                import_id=pair.first.import_id,
+                import_id=getattr(pair.first, "import_id", None),
                 image_observation_ids=(pair.first.observation_id, pair.second.observation_id),
                 calibration_observation_id=pair.calibration_observation_id,
             ),
@@ -338,7 +345,7 @@ class ReconstructionPreflight:
                 )
             )
 
-        if len(sources) != 2:
+        if not sources:
             terminal_reasons = {
                 ReconstructionFailureReason.SOURCE_INTEGRITY_FAILURE,
                 ReconstructionFailureReason.DECODE_FAILURE,
@@ -353,6 +360,26 @@ class ReconstructionPreflight:
                 status=status,
                 selection=selection,
                 sources=tuple(sources),
+                issues=tuple(issues),
+            )
+
+        if len(sources) != 2:
+            terminal_reasons = {
+                ReconstructionFailureReason.SOURCE_INTEGRITY_FAILURE,
+                ReconstructionFailureReason.DECODE_FAILURE,
+                ReconstructionFailureReason.INVALID_SOURCE_REFERENCE,
+            }
+            if any(issue.reason in terminal_reasons for issue in issues):
+                status = ReconstructionPreflightStatus.FAILED
+            elif issues:
+                status = ReconstructionPreflightStatus.INSUFFICIENT_DATA
+            else:
+                status = ReconstructionPreflightStatus.READY
+            return ReconstructionPreflightResult(
+                status=status,
+                selection=selection,
+                sources=tuple(sources),
+                selected_pair=None,
                 issues=tuple(issues),
             )
 
@@ -619,13 +646,27 @@ class ReconstructionService:
             )
 
         pair = preflight.selected_pair
-        if pair is None:
-            raise RuntimeError("ready reconstruction preflight has no selected pair")
+        inputs = ReconstructionInputCollection(
+            dataset_id=selection.dataset_id,
+            import_id=selection.import_id,
+            observations=tuple(
+                ReconstructionObservationReference(
+                    dataset_id=source.dataset_id,
+                    import_id=source.import_id,
+                    observation_kind="image_frame",
+                    observation_id=source.observation_id,
+                    payload_sha256=source.payload_sha256,
+                )
+                for source in preflight.sources
+            ),
+            calibration_observation_id=selection.calibration_observation_id,
+        )
         if hasattr(self.algorithm, "execute"):
             result = self.algorithm.execute(ReconstructionAdapterRequest(
                 selection=selection,
                 sources=preflight.sources,
                 selected_pair=pair,
+                inputs=inputs,
                 run_id=self.run_id,
             ))
         else:

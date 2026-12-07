@@ -47,11 +47,12 @@ from drone3d.contracts.benchmark_aggregation import (
     BenchmarkAggregationResult,
     BenchmarkAggregationScope,
     benchmark_aggregation_identity,
+    benchmark_aggregation_input_snapshot,
     benchmark_aggregation_inputs_sha256,
     benchmark_aggregation_result_sha256,
 )
 
-_STATE_SCHEMA_VERSION = 7
+_STATE_SCHEMA_VERSION = 8
 
 
 class ApplicationStateError(RuntimeError):
@@ -120,6 +121,13 @@ class ApplicationResultStore:
                     self._create_benchmark_tables(connection)
                 self._create_benchmark_trial_table(connection)
                 self._create_benchmark_aggregate_table(connection)
+            elif version == 7:
+                if connection.execute(
+                    "SELECT COUNT(*) FROM pragma_table_info('benchmark_aggregates') "
+                    "WHERE name='snapshot_json'"
+                ).fetchone()[0] == 0:
+                    connection.execute("ALTER TABLE benchmark_aggregates ADD COLUMN snapshot_json TEXT")
+                    connection.execute("ALTER TABLE benchmark_aggregates ADD COLUMN snapshot_sha256 TEXT")
             elif version != _STATE_SCHEMA_VERSION:
                 raise ApplicationStateError(
                     f"unsupported application state schema version: {version}"
@@ -204,6 +212,8 @@ class ApplicationResultStore:
                     "result_sha256",
                     "payload_sha256",
                     "aggregate_json",
+                    "snapshot_json",
+                    "snapshot_sha256",
                 },
             )
             if version != _STATE_SCHEMA_VERSION:
@@ -292,7 +302,7 @@ class ApplicationResultStore:
             "definition_sha256 TEXT NOT NULL, experiment_id TEXT NOT NULL, "
             "schema_version TEXT NOT NULL, created_at TEXT NOT NULL, "
             "result_sha256 TEXT NOT NULL, payload_sha256 TEXT NOT NULL, "
-            "aggregate_json TEXT NOT NULL, "
+            "aggregate_json TEXT NOT NULL, snapshot_json TEXT, snapshot_sha256 TEXT, "
             "FOREIGN KEY(plan_sha256) REFERENCES benchmark_plans(plan_sha256))"
         )
         connection.execute(
@@ -1245,6 +1255,40 @@ class ApplicationResultStore:
                 result,
                 verify_input_snapshot=True,
             )
+            trials: dict[str, BenchmarkTrial] = {}
+            reports_by_trial: dict[str, EvaluationReport | None] = {}
+            reconstructions_by_trial: dict[str, ReconstructionRunResult | None] = {}
+            for trial_id in result.selected_trial_ids:
+                trial_row = connection.execute(
+                    "SELECT * FROM benchmark_trials WHERE trial_id=?", (trial_id,)
+                ).fetchone()
+                trial = self._decode_benchmark_trial(connection, trial_row)
+                trials[trial_id] = trial
+                if trial.evaluation_run_id is not None:
+                    report_row = connection.execute(
+                        "SELECT report_json FROM evaluation_runs WHERE evaluation_id=?",
+                        (trial.evaluation_run_id,),
+                    ).fetchone()
+                    reports_by_trial[trial_id] = EvaluationReport.model_validate_json(report_row["report_json"])
+                else:
+                    reports_by_trial[trial_id] = None
+                if trial.reconstruction_run_id is not None:
+                    reconstruction_row = connection.execute(
+                        "SELECT result_json FROM reconstruction_runs WHERE run_id=?",
+                        (trial.reconstruction_run_id,),
+                    ).fetchone()
+                    reconstructions_by_trial[trial_id] = ReconstructionRunResult.model_validate_json(
+                        reconstruction_row["result_json"]
+                    )
+                else:
+                    reconstructions_by_trial[trial_id] = None
+            snapshot_json = benchmark_aggregation_input_snapshot(
+                result.plan_sha256,
+                tuple(trials.values()),
+                reports_by_trial,
+                reconstructions_by_trial,
+            )
+            snapshot_digest = sha256(snapshot_json.encode("utf-8")).hexdigest()
             existing = connection.execute(
                 "SELECT * FROM benchmark_aggregates WHERE aggregation_id=?",
                 (result.aggregation_id,),
@@ -1260,8 +1304,9 @@ class ApplicationResultStore:
                 connection.execute(
                     "INSERT INTO benchmark_aggregates "
                     "(aggregation_id, plan_sha256, benchmark_id, benchmark_version, definition_sha256, "
-                    "experiment_id, schema_version, created_at, result_sha256, payload_sha256, aggregate_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "experiment_id, schema_version, created_at, result_sha256, payload_sha256, aggregate_json, "
+                    "snapshot_json, snapshot_sha256) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         result.aggregation_id,
                         result.plan_sha256,
@@ -1274,6 +1319,8 @@ class ApplicationResultStore:
                         result.result_sha256,
                         payload_digest,
                         serialized,
+                        snapshot_json,
+                        snapshot_digest,
                     ),
                 )
             except sqlite3.IntegrityError as error:
@@ -1294,6 +1341,22 @@ class ApplicationResultStore:
             raise BenchmarkAggregationIntegrityError("stored aggregate payload is malformed") from error
         if canonical_benchmark_json(result) != serialized:
             raise BenchmarkAggregationIntegrityError("stored aggregate payload is not canonical")
+        snapshot_json = row["snapshot_json"] if "snapshot_json" in row.keys() else None
+        snapshot_digest = row["snapshot_sha256"] if "snapshot_sha256" in row.keys() else None
+        if snapshot_json is not None or snapshot_digest is not None:
+            if snapshot_json is None or snapshot_digest is None:
+                raise BenchmarkAggregationIntegrityError("aggregate snapshot is incomplete")
+            if sha256(snapshot_json.encode("utf-8")).hexdigest() != snapshot_digest:
+                raise BenchmarkAggregationIntegrityError("aggregate snapshot digest does not match its payload")
+            try:
+                snapshot = json.loads(snapshot_json)
+            except (json.JSONDecodeError, TypeError) as error:
+                raise BenchmarkAggregationIntegrityError("aggregate snapshot is malformed") from error
+            if not isinstance(snapshot, dict) or snapshot.get("snapshot_version") != "1.0":
+                raise BenchmarkAggregationIntegrityError("aggregate snapshot is malformed or unsupported")
+            canonical_snapshot = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+            if canonical_snapshot != snapshot_json:
+                raise BenchmarkAggregationIntegrityError("aggregate snapshot is not canonical")
         if (
             result.aggregation_id != row["aggregation_id"]
             or result.plan_sha256 != row["plan_sha256"]
@@ -1405,12 +1468,22 @@ class ApplicationResultStore:
             raise ApplicationStateError("reconstruction result identity differs from its stored index")
         return result
 
-    def list_evaluations_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
+    def list_evaluations(
+        self,
+        *,
+        dataset_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, object]]:
+        if limit < 1 or offset < 0:
+            raise ValueError("evaluation pagination values are invalid")
+        where = " WHERE dataset_id=?" if dataset_id is not None else ""
+        parameters: tuple[object, ...] = (dataset_id, limit, offset) if dataset_id is not None else (limit, offset)
         with self._connection() as connection:
             rows = connection.execute(
                 "SELECT evaluation_id, dataset_id, created_at, status, report_json "
-                "FROM evaluation_runs WHERE dataset_id=? ORDER BY created_at, evaluation_id",
-                (dataset_id,),
+                "FROM evaluation_runs" + where + " ORDER BY created_at, evaluation_id LIMIT ? OFFSET ?",
+                parameters,
             ).fetchall()
         return [
             {
@@ -1422,6 +1495,32 @@ class ApplicationResultStore:
             }
             for row in rows
         ]
+
+    def count_evaluations(self, *, dataset_id: str | None = None) -> int:
+        with self._connection() as connection:
+            if dataset_id is None:
+                return connection.execute("SELECT COUNT(*) FROM evaluation_runs").fetchone()[0]
+            return connection.execute(
+                "SELECT COUNT(*) FROM evaluation_runs WHERE dataset_id=?", (dataset_id,)
+            ).fetchone()[0]
+
+    def list_evaluations_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
+        total = self.count_evaluations(dataset_id=dataset_id)
+        return self.list_evaluations(dataset_id=dataset_id, limit=max(total, 1), offset=0)
+
+    def list_benchmark_trials(self, *, limit: int = 100, offset: int = 0) -> tuple[BenchmarkTrial, ...]:
+        if limit < 1 or offset < 0:
+            raise ValueError("trial pagination values are invalid")
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM benchmark_trials ORDER BY created_at, trial_id LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+            return tuple(self._decode_benchmark_trial(connection, row) for row in rows)
+
+    def count_benchmark_trials(self) -> int:
+        with self._connection() as connection:
+            return connection.execute("SELECT COUNT(*) FROM benchmark_trials").fetchone()[0]
 
     def list_quality_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
         with self._connection() as connection:

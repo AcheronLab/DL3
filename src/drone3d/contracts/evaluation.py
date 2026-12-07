@@ -1,6 +1,8 @@
 """Model-independent contracts for reconstruction evaluation."""
 
 from enum import Enum
+from hashlib import sha256
+import json
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -263,6 +265,30 @@ class EvaluationWarning(ContractModel):
     frame_id: str | None = None
 
 
+class EvaluationInputSnapshot(ContractModel):
+    """Immutable typed pose inputs supplied to one evaluation execution."""
+
+    prediction_poses: tuple[EvaluationPoseSample, ...]
+    ground_truth_poses: tuple[EvaluationPoseSample, ...]
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_digest(self) -> "EvaluationInputSnapshot":
+        canonical = json.dumps(
+            {
+                "prediction_poses": [item.model_dump(mode="json") for item in self.prediction_poses],
+                "ground_truth_poses": [item.model_dump(mode="json") for item in self.ground_truth_poses],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        if sha256(canonical.encode("utf-8")).hexdigest() != self.sha256:
+            raise ValueError("evaluation input snapshot digest does not match its content")
+        return self
+
+
 class EvaluationReport(ContractModel):
     schema_version: Literal["1.0"] = "1.0"
     evaluation_id: str = Field(min_length=1)
@@ -273,3 +299,4 @@ class EvaluationReport(ContractModel):
     metric_report: MetricAggregateReport
     provenance: EvaluationProvenance = Field(default_factory=EvaluationProvenance)
     warnings: tuple[EvaluationWarning, ...] = ()
+    input_snapshot: EvaluationInputSnapshot | None = None
