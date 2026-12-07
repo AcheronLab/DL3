@@ -27,8 +27,14 @@ class FrameSequence:
         if any(frame.observation.kind is not ObservationKind.IMAGE_FRAME for frame in self.frames):
             raise ValueError("frame sequences contain image observations only")
         timeline = ClockTimeline.from_timestamp(self.frames[0].timeline_timestamp)
+        revision = (
+            self.frames[0].observation.dataset_id,
+            self.frames[0].observation.import_id,
+        )
         previous = self.frames[0].timeline_timestamp.value_ns
         for frame in self.frames[1:]:
+            if (frame.observation.dataset_id, frame.observation.import_id) != revision:
+                raise ValueError("frame sequence cannot cross dataset import revisions")
             if ClockTimeline.from_timestamp(frame.timeline_timestamp) != timeline:
                 raise ValueError("frame sequence must use one clock timeline")
             current = frame.timeline_timestamp.value_ns
@@ -108,6 +114,7 @@ def iter_frame_sequences(
         tuple[TimedObservation, SynchronizedGroup | None, tuple[TimedObservation, ...]]
     ] = deque()
     timeline: ClockTimeline | None = None
+    revision: tuple[str, str | None] | None = None
     seen = 0
     next_temporal_start: int | None = None
     pending_sequence: FrameSequence | None = None
@@ -129,10 +136,18 @@ def iter_frame_sequences(
         if image.observation.kind is not ObservationKind.IMAGE_FRAME:
             raise InvalidReaderQueryError("frame sequences accept image-frame observations only")
         current_timeline = ClockTimeline.from_timestamp(image.timeline_timestamp)
+        current_revision = (
+            image.observation.dataset_id,
+            image.observation.import_id,
+        )
         if timeline is None:
             timeline = current_timeline
         elif timeline != current_timeline:
             raise InvalidReaderQueryError("frame sequence contains incompatible clock timelines")
+        if revision is None:
+            revision = current_revision
+        elif revision != current_revision:
+            raise InvalidReaderQueryError("frame sequence cannot cross dataset import revisions")
         if buffer and image.timeline_timestamp.value_ns < buffer[-1][0].timeline_timestamp.value_ns:
             raise InvalidReaderQueryError("frame observations must be ordered ascending")
 

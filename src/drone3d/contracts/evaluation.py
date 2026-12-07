@@ -72,6 +72,7 @@ class GroundTruthReference(ContractModel):
     scale_status: ScaleStatus
     source_artifact_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     timestamps: tuple[TimestampAssociation, ...] = ()
+    dataset_import_id: str | None = None
 
     @field_validator("frame_ids")
     @classmethod
@@ -92,6 +93,7 @@ class PredictionReference(ContractModel):
     translation_unit: EvaluationTranslationUnit
     scale_status: ScaleStatus
     timestamps: tuple[TimestampAssociation, ...] = ()
+    dataset_import_id: str | None = None
 
     @field_validator("frame_ids")
     @classmethod
@@ -114,6 +116,7 @@ class EvaluationPoseSample(ContractModel):
 class EvaluationRequest(ContractModel):
     evaluation_id: str = Field(min_length=1)
     dataset_id: str = Field(min_length=1)
+    dataset_import_id: str | None = None
     reconstruction_run_id: str = Field(min_length=1)
     ground_truth: GroundTruthReference
     prediction: PredictionReference
@@ -127,6 +130,19 @@ class EvaluationRequest(ContractModel):
             raise ValueError("evaluation dataset ID must match prediction dataset ID")
         if self.reconstruction_run_id != self.prediction.reconstruction_run_id:
             raise ValueError("evaluation run ID must match prediction reconstruction run ID")
+        for reference in (self.ground_truth, self.prediction):
+            if (
+                self.dataset_import_id is not None
+                and reference.dataset_import_id != self.dataset_import_id
+            ):
+                raise ValueError("evaluation references must use the request's exact dataset import")
+        reference_imports = {
+            reference.dataset_import_id
+            for reference in (self.ground_truth, self.prediction)
+            if reference.dataset_import_id is not None
+        }
+        if len(reference_imports) > 1:
+            raise ValueError("prediction and ground truth must use the same dataset import")
         return self
 
 

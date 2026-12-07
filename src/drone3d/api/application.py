@@ -20,7 +20,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError, field_validator
 
 from drone3d.contracts.base import ContractModel
-from drone3d.datasets.catalog import DatasetConflictError, DatasetNotFoundError, DatasetStore
+from drone3d.datasets.catalog import (
+    DatasetConflictError,
+    DatasetImportRevisionError,
+    DatasetNotFoundError,
+    DatasetStore,
+)
 from drone3d.datasets.media import (
     MediaPipeline,
     MediaPipelineConfig,
@@ -58,6 +63,7 @@ MAX_OBSERVATIONS_PER_PAGE = 500
 
 class ReconstructionInputRequest(ContractModel):
     dataset_id: str = Field(min_length=1)
+    import_id: str | None = None
     adapter_id: str | None = None
     image_observation_ids: list[str]
     calibration_observation_id: str | None = None
@@ -204,13 +210,13 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
                 )
         return app.state.dataset_store, app.state.run_store
 
-    def get_reader(dataset_id: str) -> DatasetReader:
+    def get_reader(dataset_id: str, import_id: str | None = None) -> DatasetReader:
         catalog, _ = stores()
         try:
-            return DatasetReader(catalog, dataset_id)
+            return DatasetReader(catalog, dataset_id, import_id=import_id)
         except DatasetNotFound as exc:
             raise HTTPException(404, str(exc)) from exc
-        except InvalidDatasetStateError as exc:
+        except (InvalidDatasetStateError, DatasetImportRevisionError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.get("/health")
@@ -307,11 +313,12 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
     @app.get("/api/datasets/{dataset_id}/observations")
     def list_observations(
         dataset_id: str,
+        import_id: str | None = None,
         kind: ObservationKind | None = None,
         limit: Annotated[int, Query(ge=1, le=MAX_OBSERVATIONS_PER_PAGE)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> dict[str, object]:
-        reader = get_reader(dataset_id)
+        reader = get_reader(dataset_id, import_id)
         observations = reader.iter_observations(kinds=kind)
         page_with_lookahead = list(islice(observations, offset, offset + limit + 1))
         page = page_with_lookahead[:limit]
@@ -319,6 +326,7 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
             "items": [
                 {
                     "dataset_id": item.dataset_id,
+                    "import_id": item.import_id,
                     "kind": item.kind.value,
                     "observation_id": item.observation_id,
                     "record": item.record.model_dump(mode="json"),
@@ -378,11 +386,12 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
     @app.post("/api/datasets/{dataset_id}/quality")
     def assess_dataset(
         dataset_id: str,
+        import_id: str | None = None,
         profile: QualityProfile = QualityProfile.GENERAL,
         max_gap_ns: Annotated[int | None, Query(ge=0)] = None,
         sync_tolerance_ns: Annotated[int | None, Query(ge=0)] = None,
     ) -> dict[str, object]:
-        get_reader(dataset_id)
+        get_reader(dataset_id, import_id)
         report_config = QualityConfig(
             maximum_temporal_gap_ns=(
                 max_gap_ns if max_gap_ns is not None else 1_000_000_000
@@ -397,6 +406,7 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
             dataset_id,
             profile=profile,
             config=report_config,
+            import_id=import_id,
         )
         _, run_store = stores()
         run_store.record_quality(report)
@@ -413,10 +423,10 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
         dataset_id: str,
         selection_request: ReconstructionInputRequest,
     ) -> dict[str, object]:
-        reader = get_reader(dataset_id)
         try:
             selection = ReconstructionInputSelection(
                 dataset_id=selection_request.dataset_id,
+                import_id=selection_request.import_id,
                 image_observation_ids=tuple(selection_request.image_observation_ids),
                 calibration_observation_id=selection_request.calibration_observation_id,
             )
@@ -424,6 +434,7 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
             raise HTTPException(422, str(exc)) from exc
         if selection.dataset_id != dataset_id:
             raise HTTPException(422, "selection dataset_id must match the route dataset_id")
+        reader = get_reader(dataset_id, selection.import_id)
         preflight = ReconstructionService(
             reader,
             decoder=PillowImageDecoder(),
@@ -435,10 +446,10 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
         dataset_id: str,
         selection_request: ReconstructionInputRequest,
     ) -> dict[str, object]:
-        reader = get_reader(dataset_id)
         try:
             selection = ReconstructionInputSelection(
                 dataset_id=selection_request.dataset_id,
+                import_id=selection_request.import_id,
                 image_observation_ids=tuple(selection_request.image_observation_ids),
                 calibration_observation_id=selection_request.calibration_observation_id,
             )
@@ -446,6 +457,7 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
             raise HTTPException(422, str(exc)) from exc
         if selection.dataset_id != dataset_id:
             raise HTTPException(422, "selection dataset_id must match the route dataset_id")
+        reader = get_reader(dataset_id, selection.import_id)
         _, run_store = stores()
         from drone3d.datasets.reconstruction import ReconstructionExecutionService
 
@@ -534,8 +546,9 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
         dataset_id: str,
         observation_id: str,
         kind: ObservationKind,
+        import_id: str | None = None,
     ) -> Response:
-        reader = get_reader(dataset_id)
+        reader = get_reader(dataset_id, import_id)
         try:
             observation = reader.get_observation(kind, observation_id)
             pipeline = MediaPipeline(
@@ -569,8 +582,9 @@ def create_app(storage_root: str | Path | None = None) -> FastAPI:
         dataset_id: str,
         observation_id: str,
         kind: ObservationKind,
+        import_id: str | None = None,
     ) -> dict[str, object]:
-        reader = get_reader(dataset_id)
+        reader = get_reader(dataset_id, import_id)
         try:
             observation = reader.get_observation(kind, observation_id)
             result = MediaPipeline(

@@ -122,6 +122,7 @@ class EvaluationOrchestrationService:
                 runtime_name="cpython",
                 runtime_version=platform.python_version(),
                 backend="cpu",
+                dataset_import_id=request.dataset_import_id,
             ),
             warnings=tuple(warnings),
         )

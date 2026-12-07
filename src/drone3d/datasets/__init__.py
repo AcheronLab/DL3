@@ -3,6 +3,10 @@
 from .catalog import (
     DatasetConflictError,
     DatasetError,
+    DatasetImportIntegrityError,
+    DatasetImportMembershipUnavailableError,
+    DatasetImportNotFoundError,
+    DatasetImportRevisionError,
     DatasetNotFoundError,
     DatasetSchemaError,
     DatasetStorageError,

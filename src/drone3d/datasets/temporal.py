@@ -241,16 +241,26 @@ def query_observations(
             "payload_sha256 TEXT, source_path TEXT, timestamp_ns INTEGER NOT NULL, "
             "PRIMARY KEY(kind, observation_id))"
         )
-        select = (
-            "SELECT kind, observation_id, record_json, payload_sha256, source_path "
-            "FROM observations WHERE dataset_id=?"
-        )
-        parameters: tuple[object, ...] = (reader.dataset_id,)
+        if reader.import_id is None:
+            select = (
+                "SELECT o.kind, o.observation_id, o.record_json, o.payload_sha256, o.source_path "
+                "FROM observations AS o WHERE o.dataset_id=?"
+            )
+            parameters: tuple[object, ...] = (reader.dataset_id,)
+        else:
+            select = (
+                "SELECT o.kind, o.observation_id, o.record_json, o.payload_sha256, o.source_path "
+                "FROM import_observations AS m JOIN observations AS o "
+                "ON o.dataset_id=m.dataset_id AND o.kind=m.kind "
+                "AND o.observation_id=m.observation_id "
+                "WHERE m.dataset_id=? AND m.import_id=?"
+            )
+            parameters = (reader.dataset_id, reader.import_id)
         if query.kinds is not None:
             placeholders = ",".join("?" for _ in query.kinds)
-            select += f" AND kind IN ({placeholders})"
+            select += f" AND o.kind IN ({placeholders})"
             parameters += tuple(kind.value for kind in query.kinds)
-        select += " ORDER BY kind, observation_id"
+        select += " ORDER BY o.kind, o.observation_id"
 
         for row in catalog_connection.execute(select, parameters):
             observation = reader._decode_row(row)

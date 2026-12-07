@@ -75,6 +75,8 @@ class ReconstructionFailureReason(str, Enum):
     INSUFFICIENT_IMAGES = "insufficient_images"
     INVALID_SOURCE_REFERENCE = "invalid_source_reference"
     SOURCE_INTEGRITY_FAILURE = "source_integrity_failure"
+    DATASET_IMPORT_UNAVAILABLE = "dataset_import_unavailable"
+    DATASET_IMPORT_MISMATCH = "dataset_import_mismatch"
     DECODE_FAILURE = "decode_failure"
     INCOMPATIBLE_TIMELINE = "incompatible_timeline"
     UNSUPPORTED_DISTORTION = "unsupported_distortion"
@@ -99,10 +101,11 @@ class ReconstructionInputSelection(ContractModel):
     """Dataset-local selection; image IDs are requested as an ordered pair."""
 
     dataset_id: str = Field(min_length=1)
+    import_id: str | None = None
     image_observation_ids: tuple[str, ...]
     calibration_observation_id: str | None = None
 
-    @field_validator("dataset_id", "calibration_observation_id")
+    @field_validator("dataset_id", "import_id", "calibration_observation_id")
     @classmethod
     def reject_blank_identifiers(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
@@ -125,6 +128,7 @@ class ReconstructionImageSource(ContractModel):
     """Validated immutable source identity for one selected image."""
 
     dataset_id: str = Field(min_length=1)
+    import_id: str | None = None
     observation_kind: Literal["image_frame"]
     observation_id: str = Field(min_length=1)
     source_path: str = Field(min_length=1)
@@ -137,6 +141,8 @@ class ReconstructionImageSource(ContractModel):
             raise ValueError("reconstruction source must be an image_frame")
         if self.observation_id != self.metadata.frame_id:
             raise ValueError("source observation ID must match image frame ID")
+        if self.import_id is not None and not self.import_id.strip():
+            raise ValueError("source import ID cannot be blank")
         return self
 
 
@@ -153,6 +159,8 @@ class SelectedImagePair(ContractModel):
         first, second = self.first, self.second
         if first.dataset_id != second.dataset_id:
             raise ValueError("selected images must belong to one dataset")
+        if first.import_id != second.import_id:
+            raise ValueError("selected images must belong to one dataset import")
         if first.observation_id == second.observation_id:
             raise ValueError("selected image observations must be distinct")
         if first.payload_sha256 == second.payload_sha256:
@@ -546,4 +554,6 @@ class ReconstructionRunResult(ContractModel):
             pass
         if any(source.dataset_id != self.dataset_id for source in self.sources):
             raise ValueError("run sources must belong to the run dataset")
+        if any(source.import_id != self.selection.import_id for source in self.sources):
+            raise ValueError("run sources must belong to the selected dataset import")
         return self

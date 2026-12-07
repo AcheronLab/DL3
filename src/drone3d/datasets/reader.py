@@ -85,6 +85,7 @@ class DatasetObservation:
     observation_id: str
     record: ContractModel
     payload: PayloadReference | None
+    import_id: str | None = None
 
 
 _RECORD_MODELS: dict[ObservationKind, type[ContractModel]] = {
@@ -105,9 +106,17 @@ class DatasetReader:
     explicit ``read_payload`` call and are verified before being returned.
     """
 
-    def __init__(self, store: DatasetStore, dataset_id: str):
+    def __init__(
+        self,
+        store: DatasetStore,
+        dataset_id: str,
+        import_id: str | None = None,
+    ):
         self._store = store
         self.dataset_id = dataset_id
+        self.import_id = import_id
+        if import_id is not None:
+            store.validate_import_revision(dataset_id, import_id)
         connection = self._connect_readonly()
         try:
             row = connection.execute(
@@ -116,18 +125,41 @@ class DatasetReader:
             if row is None:
                 raise DatasetNotFound(f"dataset not found: {dataset_id}")
             dataset = store._row_to_dataset(row)
+            if import_id is None:
+                counts_query = (
+                    "SELECT kind, COUNT(*) AS count FROM observations "
+                    "WHERE dataset_id=? GROUP BY kind"
+                )
+                counts_parameters = (dataset_id,)
+                payload_query = (
+                    "SELECT COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS bytes "
+                    "FROM payloads WHERE dataset_id=?"
+                )
+                payload_parameters = (dataset_id,)
+            else:
+                counts_query = (
+                    "SELECT o.kind, COUNT(*) AS count FROM import_observations AS m "
+                    "JOIN observations AS o ON o.dataset_id=m.dataset_id AND o.kind=m.kind "
+                    "AND o.observation_id=m.observation_id "
+                    "WHERE m.dataset_id=? AND m.import_id=? GROUP BY o.kind"
+                )
+                counts_parameters = (dataset_id, import_id)
+                payload_query = (
+                    "SELECT COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS bytes "
+                    "FROM (SELECT DISTINCT p.sha256, p.size_bytes FROM import_observations AS m "
+                    "JOIN observations AS o ON o.dataset_id=m.dataset_id AND o.kind=m.kind "
+                    "AND o.observation_id=m.observation_id "
+                    "JOIN payloads AS p ON p.dataset_id=o.dataset_id AND p.sha256=o.payload_sha256 "
+                    "WHERE m.dataset_id=? AND m.import_id=?)"
+                )
+                payload_parameters = (dataset_id, import_id)
             counts = {
                 item["kind"]: item["count"]
-                for item in connection.execute(
-                    "SELECT kind, COUNT(*) AS count FROM observations "
-                    "WHERE dataset_id=? GROUP BY kind",
-                    (dataset_id,),
-                )
+                for item in connection.execute(counts_query, counts_parameters)
             }
             payload = connection.execute(
-                "SELECT COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS bytes "
-                "FROM payloads WHERE dataset_id=?",
-                (dataset_id,),
+                payload_query,
+                payload_parameters,
             ).fetchone()
         except sqlite3.Error as error:
             raise InvalidDatasetStateError(f"could not read dataset catalog: {error}") from error
@@ -189,16 +221,26 @@ class DatasetReader:
         selected = self._normalize_kinds(kinds)
         connection = self._connect_readonly()
         try:
-            query = (
-                "SELECT kind, observation_id, record_json, payload_sha256, source_path "
-                "FROM observations WHERE dataset_id=?"
-            )
-            parameters: tuple[object, ...] = (self.dataset_id,)
+            if self.import_id is None:
+                query = (
+                    "SELECT o.kind, o.observation_id, o.record_json, o.payload_sha256, o.source_path "
+                    "FROM observations AS o WHERE o.dataset_id=?"
+                )
+                parameters: tuple[object, ...] = (self.dataset_id,)
+            else:
+                query = (
+                    "SELECT o.kind, o.observation_id, o.record_json, o.payload_sha256, o.source_path "
+                    "FROM import_observations AS m JOIN observations AS o "
+                    "ON o.dataset_id=m.dataset_id AND o.kind=m.kind "
+                    "AND o.observation_id=m.observation_id "
+                    "WHERE m.dataset_id=? AND m.import_id=?"
+                )
+                parameters = (self.dataset_id, self.import_id)
             if selected is not None:
                 placeholders = ",".join("?" for _ in selected)
-                query += f" AND kind IN ({placeholders})"
+                query += f" AND o.kind IN ({placeholders})"
                 parameters += tuple(kind.value for kind in selected)
-            query += " ORDER BY kind, observation_id"
+            query += " ORDER BY o.kind, o.observation_id"
             cursor = connection.execute(query, parameters)
             while row := cursor.fetchone():
                 yield self._decode_row(row)
@@ -212,11 +254,22 @@ class DatasetReader:
             raise InvalidReaderQueryError("a known observation kind and nonblank ID are required")
         connection = self._connect_readonly()
         try:
-            row = connection.execute(
-                "SELECT kind, observation_id, record_json, payload_sha256, source_path "
-                "FROM observations WHERE dataset_id=? AND kind=? AND observation_id=?",
-                (self.dataset_id, kind.value, observation_id),
-            ).fetchone()
+            if self.import_id is None:
+                query = (
+                    "SELECT o.kind, o.observation_id, o.record_json, o.payload_sha256, o.source_path "
+                    "FROM observations AS o WHERE o.dataset_id=? AND o.kind=? AND o.observation_id=?"
+                )
+                parameters = (self.dataset_id, kind.value, observation_id)
+            else:
+                query = (
+                    "SELECT o.kind, o.observation_id, o.record_json, o.payload_sha256, o.source_path "
+                    "FROM import_observations AS m JOIN observations AS o "
+                    "ON o.dataset_id=m.dataset_id AND o.kind=m.kind "
+                    "AND o.observation_id=m.observation_id "
+                    "WHERE m.dataset_id=? AND m.import_id=? AND o.kind=? AND o.observation_id=?"
+                )
+                parameters = (self.dataset_id, self.import_id, kind.value, observation_id)
+            row = connection.execute(query, parameters).fetchone()
         finally:
             connection.close()
         if row is None:
@@ -272,11 +325,16 @@ class DatasetReader:
             observation_id=row["observation_id"],
             record=record,
             payload=payload,
+            import_id=self.import_id,
         )
 
     def read_payload(self, observation: DatasetObservation) -> bytes:
         """Load a referenced payload only after validating its size and digest."""
-        if observation.dataset_id != self.dataset_id or observation.payload is None:
+        if (
+            observation.dataset_id != self.dataset_id
+            or observation.import_id != self.import_id
+            or observation.payload is None
+        ):
             raise InvalidReaderQueryError("observation has no payload in this dataset")
         reference = observation.payload
         connection = self._connect_readonly()
@@ -286,14 +344,20 @@ class DatasetReader:
                 "JOIN payloads AS p ON p.dataset_id=o.dataset_id "
                 "AND p.sha256=o.payload_sha256 "
                 "WHERE o.dataset_id=? AND o.kind=? AND o.observation_id=? "
-                "AND o.payload_sha256=? AND o.source_path=?",
+                "AND o.payload_sha256=? AND o.source_path=? "
+                + (
+                    "AND EXISTS (SELECT 1 FROM import_observations AS m "
+                    "WHERE m.dataset_id=o.dataset_id AND m.kind=o.kind "
+                    "AND m.observation_id=o.observation_id AND m.import_id=?)"
+                    if self.import_id is not None else ""
+                ),
                 (
                     self.dataset_id,
                     observation.kind.value,
                     observation.observation_id,
                     reference.sha256,
                     reference.source_path,
-                ),
+                ) + ((self.import_id,) if self.import_id is not None else ()),
             ).fetchone()
         finally:
             connection.close()

@@ -17,6 +17,7 @@ from .evaluation import (
     AlignmentMode,
     EvaluationConfiguration,
     EvaluationPoseDirection,
+    EvaluationTranslationUnit,
     MetricResult,
     MetricStatus,
     RPEFrameInterval,
@@ -259,6 +260,11 @@ class MaximumFailedTrialsCriterion(FrozenContractModel):
     maximum: int = Field(ge=0)
 
 
+class MinimumSuccessfulTrialsCriterion(FrozenContractModel):
+    kind: Literal["minimum_successful_trials"]
+    minimum: int = Field(ge=1)
+
+
 class MaximumInvalidTrialsCriterion(FrozenContractModel):
     kind: Literal["maximum_invalid_trials"]
     maximum: int = Field(ge=0)
@@ -311,6 +317,7 @@ BenchmarkAcceptanceRule = (
     BenchmarkAcceptanceCriterion
     | MinimumFrameCoverageCriterion
     | RequiredSuccessfulMetricsCriterion
+    | MinimumSuccessfulTrialsCriterion
     | MaximumFailedTrialsCriterion
     | MaximumInvalidTrialsCriterion
     | RequiredProvenanceCriterion
@@ -965,6 +972,11 @@ class MetricComparabilityMetadata(FrozenContractModel):
     dataset_schema_version: str | None
     dataset_import_id: str | None
     variant_id: str = Field(min_length=1)
+    translation_unit: EvaluationTranslationUnit | None = None
+    evaluation_configuration: BenchmarkEvaluationConfiguration | None = None
+    prediction_frame_ids: tuple[str, ...] | None = None
+    ground_truth_frame_ids: tuple[str, ...] | None = None
+    matched_frame_ids: tuple[str, ...] | None = None
 
     @field_validator("metric_id", "metric_definition_version", "variant_id")
     @classmethod
@@ -1136,6 +1148,11 @@ class MetricComparabilityReason(str, Enum):
     DATASET_ID_MISMATCH = "dataset_id_mismatch"
     DATASET_SCHEMA_MISMATCH = "dataset_schema_mismatch"
     DATASET_IMPORT_MISMATCH = "dataset_import_mismatch"
+    TRANSLATION_UNIT_MISMATCH = "translation_unit_mismatch"
+    EVALUATION_CONFIGURATION_MISMATCH = "evaluation_configuration_mismatch"
+    PREDICTION_COVERAGE_MISMATCH = "prediction_coverage_mismatch"
+    GROUND_TRUTH_COVERAGE_MISMATCH = "ground_truth_coverage_mismatch"
+    MATCHED_FRAME_SET_MISMATCH = "matched_frame_set_mismatch"
     MISSING_METRIC = "missing_metric"
     MISSING_COMPARABILITY_METADATA = "missing_comparability_metadata"
     INVALID_METRIC_RESULT = "invalid_metric_result"
@@ -1219,6 +1236,7 @@ def assess_metric_comparability(
         )
 
     mismatches: list[MetricComparabilityReason] = []
+    missing: list[MetricComparabilityReason] = []
     if left_metadata.metric_id != right_metadata.metric_id:
         mismatches.append(MetricComparabilityReason.METRIC_ID_MISMATCH)
     if left_metadata.metric_definition_version != right_metadata.metric_definition_version:
@@ -1258,6 +1276,23 @@ def assess_metric_comparability(
     for attribute, reason in dimensions:
         if getattr(left_metadata, attribute) != getattr(right_metadata, attribute):
             mismatches.append(reason)
+    optional_dimensions = (
+        ("translation_unit", MetricComparabilityReason.TRANSLATION_UNIT_MISMATCH),
+        (
+            "evaluation_configuration",
+            MetricComparabilityReason.EVALUATION_CONFIGURATION_MISMATCH,
+        ),
+        ("prediction_frame_ids", MetricComparabilityReason.PREDICTION_COVERAGE_MISMATCH),
+        ("ground_truth_frame_ids", MetricComparabilityReason.GROUND_TRUTH_COVERAGE_MISMATCH),
+        ("matched_frame_ids", MetricComparabilityReason.MATCHED_FRAME_SET_MISMATCH),
+    )
+    for attribute, reason in optional_dimensions:
+        left_value = getattr(left_metadata, attribute)
+        right_value = getattr(right_metadata, attribute)
+        if left_value is None or right_value is None:
+            missing.append(MetricComparabilityReason.MISSING_COMPARABILITY_METADATA)
+        elif left_value != right_value:
+            mismatches.append(reason)
     if (
         left_metadata.dataset_schema_version is None
         or right_metadata.dataset_schema_version is None
@@ -1269,6 +1304,13 @@ def assess_metric_comparability(
             left_variant_id=left_variant,
             right_variant_id=right_variant,
             reasons=(MetricComparabilityReason.MISSING_COMPARABILITY_METADATA,),
+        )
+    if missing and not mismatches:
+        return MetricComparabilityReport(
+            status=MetricComparabilityStatus.MISSING,
+            left_variant_id=left_variant,
+            right_variant_id=right_variant,
+            reasons=tuple(sorted(set(missing), key=lambda item: item.value)),
         )
 
     return MetricComparabilityReport(

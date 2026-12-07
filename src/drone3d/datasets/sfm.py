@@ -604,6 +604,7 @@ class SfmAlgorithm:
 
         selection = ReconstructionInputSelection(
             dataset_id=pair.first.dataset_id,
+            import_id=pair.first.import_id,
             image_observation_ids=(pair.first.observation_id, pair.second.observation_id),
             calibration_observation_id=pair.calibration_observation_id,
         )

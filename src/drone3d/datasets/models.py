@@ -10,7 +10,7 @@ from pydantic import Field, field_validator, model_validator
 from drone3d.contracts.base import ContractModel
 
 DATASET_SCHEMA_VERSION = "1.0"
-CATALOG_SCHEMA_VERSION = 1
+CATALOG_SCHEMA_VERSION = 2
 DATASET_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 JsonScalar = str | int | float | bool | None
 

@@ -122,6 +122,7 @@ class NotImplementedReconstructionAlgorithm:
             dataset_id=pair.first.dataset_id,
             selection=ReconstructionInputSelection(
                 dataset_id=pair.first.dataset_id,
+                import_id=pair.first.import_id,
                 image_observation_ids=(pair.first.observation_id, pair.second.observation_id),
                 calibration_observation_id=pair.calibration_observation_id,
             ),
@@ -171,6 +172,7 @@ class UnavailableReconstructionAdapter:
         return self.execute(ReconstructionAdapterRequest(
             selection=ReconstructionInputSelection(
                 dataset_id=pair.dataset_id if hasattr(pair, "dataset_id") else pair.first.dataset_id,
+                import_id=pair.first.import_id,
                 image_observation_ids=(pair.first.observation_id, pair.second.observation_id),
                 calibration_observation_id=pair.calibration_observation_id,
             ),
@@ -204,6 +206,16 @@ class ReconstructionPreflight:
         )
 
     def run(self, selection: ReconstructionInputSelection) -> ReconstructionPreflightResult:
+        if selection.import_id != self.reader.import_id:
+            issue = self._issue(
+                ReconstructionFailureReason.DATASET_IMPORT_MISMATCH,
+                "Selected import revision does not match the reader's exact revision scope.",
+            )
+            return ReconstructionPreflightResult(
+                status=ReconstructionPreflightStatus.FAILED,
+                selection=selection,
+                issues=(issue,),
+            )
         issues: list[ReconstructionIssue] = []
         sources: list[ReconstructionImageSource] = []
 
@@ -317,6 +329,7 @@ class ReconstructionPreflight:
             sources.append(
                 ReconstructionImageSource(
                     dataset_id=self.reader.dataset_id,
+                    import_id=observation.import_id,
                     observation_kind="image_frame",
                     observation_id=observation.observation_id,
                     source_path=observation.payload.source_path,

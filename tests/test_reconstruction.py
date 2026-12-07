@@ -565,7 +565,7 @@ def test_reconstruction_run_migrates_application_schema_v2_and_persists(tmp_path
     assert history[0]["result"]["status"] == "not_implemented"
 
     connection = sqlite3.connect(database_path)
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
     connection.close()
 
 

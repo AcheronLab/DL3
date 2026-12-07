@@ -26,7 +26,7 @@ from drone3d.contracts import (
 )
 from drone3d.contracts.base import ContractModel
 
-from .catalog import DatasetStore
+from .catalog import DatasetImportRevisionError, DatasetStore
 from .models import CATALOG_SCHEMA_VERSION, DatasetStatus, ObservationKind
 from .reader import (
     DatasetReader,
@@ -122,6 +122,7 @@ class ProfileReadiness(ContractModel):
 
 class DatasetQualityReport(ContractModel):
     dataset_id: str
+    import_id: str | None = None
     created_at: datetime
     dataset_schema_version: str
     catalog_schema_version: int
@@ -746,6 +747,7 @@ def _invalid_metadata_report(
     schema_version: str,
     profile: QualityProfile,
     error: Exception,
+    import_id: str | None = None,
 ) -> DatasetQualityReport:
     checks = [
         _check(
@@ -831,6 +833,7 @@ def _invalid_metadata_report(
     readiness = _readiness(profile, checks)
     return DatasetQualityReport(
         dataset_id=dataset_id,
+        import_id=import_id,
         created_at=datetime.now(timezone.utc),
         dataset_schema_version=schema_version,
         catalog_schema_version=CATALOG_SCHEMA_VERSION,
@@ -848,6 +851,7 @@ def assess_dataset(
     *,
     profile: QualityProfile = QualityProfile.GENERAL,
     config: QualityConfig | None = None,
+    import_id: str | None = None,
 ) -> DatasetQualityReport:
     """Analyze catalog and observation metadata without modifying the dataset."""
     if not isinstance(profile, QualityProfile):
@@ -870,6 +874,7 @@ def assess_dataset(
             version if isinstance(version, str) else "unknown",
             profile,
             error,
+            import_id,
         )
 
     checks: list[QualityCheck] = []
@@ -902,29 +907,44 @@ def assess_dataset(
     )
 
     try:
-        consistency = store.check_consistency(dataset_id)
-        consistency_status = AssessmentStatus.FAIL if not consistency.valid else AssessmentStatus.PASS
+        if import_id is None:
+            consistency = store.check_consistency(dataset_id)
+            consistency_valid = consistency.valid
+            observation_count = consistency.observation_count
+            payload_count = consistency.payload_count
+            issues = consistency.issues
+        else:
+            revision = store.validate_import_revision(
+                dataset_id,
+                import_id,
+                verify_payloads=True,
+            )
+            consistency_valid = True
+            observation_count = revision.observation_count
+            payload_count = revision.payload_count
+            issues = ()
+        consistency_status = AssessmentStatus.FAIL if not consistency_valid else AssessmentStatus.PASS
         checks.append(
             _check(
                 "catalog.filesystem_consistency",
                 "catalog",
                 consistency_status,
                 "Catalog references and dataset filesystem are consistent."
-                if consistency.valid
+                if consistency_valid
                 else "Catalog/filesystem inconsistencies were reported.",
                 metrics={
-                    "observation_count": consistency.observation_count,
-                    "payload_count": consistency.payload_count,
-                    "issue_count": len(consistency.issues),
+                    "observation_count": observation_count,
+                    "payload_count": payload_count,
+                    "issue_count": len(issues),
                     "issues": json.dumps(
-                        list(consistency.issues),
+                        list(issues),
                         ensure_ascii=True,
                         separators=(",", ":"),
                     ),
                 },
                 payload_references=(
                     issue.split(": ", 1)[0].replace("integrity: ", "")
-                    for issue in consistency.issues
+                    for issue in issues
                     if "payload" in issue.lower()
                 ),
             )
@@ -942,18 +962,32 @@ def assess_dataset(
 
     duplicate_rows: tuple[sqlite3.Row, ...]
     with store._reader() as connection:
+        membership_join = ""
+        membership_filter = ""
+        duplicate_parameters: tuple[object, ...] = (dataset_id, _MAX_EVIDENCE_ITEMS)
+        count_parameters: tuple[object, ...] = (dataset_id,)
+        if import_id is not None:
+            membership_join = (
+                " JOIN import_observations AS m ON m.dataset_id=o.dataset_id "
+                "AND m.kind=o.kind AND m.observation_id=o.observation_id"
+            )
+            membership_filter = " AND m.import_id=?"
+            duplicate_parameters = (dataset_id, import_id, _MAX_EVIDENCE_ITEMS)
+            count_parameters = (dataset_id, import_id)
         duplicate_rows = tuple(
             connection.execute(
-                "SELECT kind, observation_id, COUNT(*) AS count FROM observations "
-                "WHERE dataset_id=? GROUP BY kind, observation_id HAVING COUNT(*) > 1 "
-                "ORDER BY kind, observation_id LIMIT ?",
-                (dataset_id, _MAX_EVIDENCE_ITEMS),
+                "SELECT o.kind, o.observation_id, COUNT(*) AS count FROM observations AS o "
+                + membership_join + " WHERE o.dataset_id=?" + membership_filter
+                + " GROUP BY o.kind, o.observation_id HAVING COUNT(*) > 1 "
+                "ORDER BY o.kind, o.observation_id LIMIT ?",
+                duplicate_parameters,
             ).fetchall()
         )
         duplicate_identity_count = connection.execute(
-            "SELECT COUNT(*) FROM (SELECT kind, observation_id FROM observations "
-            "WHERE dataset_id=? GROUP BY kind, observation_id HAVING COUNT(*) > 1)",
-            (dataset_id,),
+            "SELECT COUNT(*) FROM (SELECT o.kind, o.observation_id FROM observations AS o "
+            + membership_join + " WHERE o.dataset_id=?" + membership_filter
+            + " GROUP BY o.kind, o.observation_id HAVING COUNT(*) > 1)",
+            count_parameters,
         ).fetchone()[0]
     checks.append(
         _check(
@@ -973,8 +1007,8 @@ def assess_dataset(
 
     reader_error: str | None = None
     try:
-        reader = DatasetReader(store, dataset_id)
-    except InvalidDatasetStateError as error:
+        reader = DatasetReader(store, dataset_id, import_id=import_id)
+    except (InvalidDatasetStateError, DatasetImportRevisionError) as error:
         reader = None
         reader_error = str(error)
 
@@ -1325,6 +1359,7 @@ def assess_dataset(
     overall = _overall_status([check.status for check in checks])
     return DatasetQualityReport(
         dataset_id=dataset_id,
+        import_id=import_id,
         created_at=datetime.now(timezone.utc),
         dataset_schema_version=dataset.schema_version,
         catalog_schema_version=CATALOG_SCHEMA_VERSION,

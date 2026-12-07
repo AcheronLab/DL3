@@ -42,6 +42,8 @@ from drone3d.datasets import (
     CATALOG_SCHEMA_VERSION,
     DATASET_SCHEMA_VERSION,
     DatasetConflictError,
+    DatasetImportIntegrityError,
+    DatasetImportMembershipUnavailableError,
     DatasetNotFoundError,
     DatasetSchemaError,
     DatasetStorageError,
@@ -49,6 +51,11 @@ from drone3d.datasets import (
     DatasetStatus,
     DatasetStore,
     DatasetUpdate,
+    DatasetReader,
+    InvalidReaderQueryError,
+    ClockTimeline,
+    TemporalQuery,
+    iter_frame_sequences,
     ObservationConflictError,
     ObservationKind,
     PayloadIntegrityError,
@@ -177,6 +184,109 @@ def write_package(package_root: Path, *, include_payload=True):
     )
     (package_root / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
     return manifest
+
+
+def test_import_membership_scopes_readers_and_preserves_shared_payloads(tmp_path):
+    store = DatasetStore(tmp_path / "revision-store")
+    store.create_dataset("Revision fixture", dataset_id="revision-fixture")
+
+    package_one = tmp_path / "package-one"
+    manifest_one = write_package(package_one)
+    result_one = store.import_package("revision-fixture", package_one)
+
+    package_two = tmp_path / "package-two"
+    manifest_two = write_package(package_two)
+    manifest_two = manifest_two.model_copy(update={
+        "source": DatasetSource(source_id="capture-two", source_type="local"),
+    })
+    (package_two / "manifest.json").write_text(manifest_two.model_dump_json(), encoding="utf-8")
+    result_two = store.import_package("revision-fixture", package_two)
+
+    package_three = tmp_path / "package-three"
+    package_three.mkdir()
+    (package_three / "media").mkdir()
+    (package_three / "media" / "frame-002.rgb").write_bytes(b"offline-frame-pixels")
+    image_two = manifest_one.images[0].model_copy(update={
+        "metadata": manifest_one.images[0].metadata.model_copy(update={"frame_id": "frame-002"}),
+        "payload_path": "media/frame-002.rgb",
+    })
+    manifest_three = manifest_one.model_copy(update={
+        "source": DatasetSource(source_id="capture-three", source_type="local"),
+        "images": (image_two,),
+        "imu_samples": (),
+        "imu_batches": (),
+        "calibrations": (),
+        "poses": (),
+        "transforms": (),
+        "telemetry": (),
+    })
+    (package_three / "manifest.json").write_text(manifest_three.model_dump_json(), encoding="utf-8")
+    result_three = store.import_package("revision-fixture", package_three)
+
+    assert len({result_one.import_id, result_two.import_id, result_three.import_id}) == 3
+    revision_one = DatasetReader(store, "revision-fixture", import_id=result_one.import_id)
+    revision_two = DatasetReader(store, "revision-fixture", import_id=result_two.import_id)
+    revision_three = DatasetReader(store, "revision-fixture", import_id=result_three.import_id)
+    assert tuple(item.observation_id for item in revision_one.iter_observations(ObservationKind.IMAGE_FRAME)) == ("frame-001",)
+    assert tuple(item.observation_id for item in revision_two.iter_observations(ObservationKind.IMAGE_FRAME)) == ("frame-001",)
+    assert tuple(item.observation_id for item in revision_three.iter_observations(ObservationKind.IMAGE_FRAME)) == ("frame-002",)
+    with pytest.raises(InvalidReaderQueryError, match="observation not found"):
+        revision_one.get_observation(ObservationKind.IMAGE_FRAME, "frame-002")
+    with pytest.raises(InvalidReaderQueryError, match="observation not found"):
+        revision_three.get_observation(ObservationKind.IMAGE_FRAME, "frame-001")
+
+    timeline = ClockTimeline(clock_domain=ClockDomain.DEVICE, clock_id="sensor-clock")
+    revision_one_frames = tuple(revision_one.query(TemporalQuery(
+        timeline=timeline,
+        kinds=(ObservationKind.IMAGE_FRAME,),
+    )))
+    revision_three_frames = tuple(revision_three.query(TemporalQuery(
+        timeline=timeline,
+        kinds=(ObservationKind.IMAGE_FRAME,),
+    )))
+    assert tuple(item.observation.observation_id for item in revision_three_frames) == ("frame-002",)
+    with pytest.raises(InvalidReaderQueryError, match="cannot cross dataset import revisions"):
+        tuple(iter_frame_sequences(
+            (revision_one_frames[0], revision_three_frames[0]),
+            sequence_length=2,
+        ))
+
+    shared_one = revision_one.get_observation(ObservationKind.IMAGE_FRAME, "frame-001")
+    shared_three = revision_three.get_observation(ObservationKind.IMAGE_FRAME, "frame-002")
+    assert shared_one.payload.sha256 == shared_three.payload.sha256
+    assert revision_one.read_payload(shared_one) == revision_three.read_payload(shared_three)
+    assert store.validate_import_revision("revision-fixture", result_one.import_id).observation_count == result_one.added_observations + result_one.duplicate_observations
+    assert store.import_package("revision-fixture", package_two).idempotent is True
+
+    with store._reader() as connection:
+        shared_memberships = connection.execute(
+            "SELECT COUNT(*) FROM import_observations WHERE dataset_id=? AND kind=? AND observation_id=?",
+            ("revision-fixture", ObservationKind.IMAGE_FRAME.value, "frame-001"),
+        ).fetchone()[0]
+        shared_payloads = connection.execute(
+            "SELECT COUNT(*) FROM payloads WHERE dataset_id=?",
+            ("revision-fixture",),
+        ).fetchone()[0]
+    assert shared_memberships == 2
+    assert shared_payloads == 1
+
+
+def test_legacy_observations_remain_unscoped_after_catalog_migration(tmp_path):
+    store = DatasetStore(tmp_path / "legacy-membership-store")
+    store.create_dataset("Legacy fixture", dataset_id="legacy-membership")
+    package = tmp_path / "legacy-package"
+    write_package(package)
+    imported = store.import_package("legacy-membership", package)
+    with store._transaction() as connection:
+        connection.execute("DROP TABLE import_observations")
+        connection.execute("PRAGMA user_version = 1")
+
+    migrated = DatasetStore(store.root)
+
+    assert tuple(migrated.list_observations("legacy-membership"))
+    with pytest.raises(DatasetImportMembershipUnavailableError):
+        DatasetReader(migrated, "legacy-membership", import_id=imported.import_id)
+    assert tuple(DatasetReader(migrated, "legacy-membership").iter_observations())
 
 
 def test_catalog_initialization_creation_retrieval_update_and_statistics(tmp_path):

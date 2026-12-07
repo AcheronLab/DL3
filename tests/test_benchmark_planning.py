@@ -1,24 +1,39 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 import os
+import math
 import sqlite3
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from drone3d.benchmarking import (
+    BenchmarkAggregationService,
+    BenchmarkExecutionError,
     BenchmarkExperimentPlanner,
+    BenchmarkPlanRevalidator,
+    BenchmarkTrialExecutionService,
+    BenchmarkTrialMaterializer,
     CatalogDatasetResolver,
+    CatalogReconstructionExecutionFactory,
     ReconstructionAdapterCatalog,
+    benchmark_trial_identity,
 )
 from drone3d.benchmarking.planning import DatasetPlanningResolutionError
 from drone3d.contracts import (
+    AcceptanceOutcomeStatus,
+    AcceptanceSummaryStatus,
     AcceptanceOperator,
     AdapterSelectionMode,
     AlignmentMode,
     BenchmarkAcceptanceCriterion,
+    BenchmarkAggregationConfiguration,
+    BenchmarkAggregationRequest,
+    BenchmarkAggregationScope,
     BenchmarkAdapterRequirements,
     BenchmarkConfigurationOverride,
     BenchmarkCorrespondencePolicy,
@@ -46,6 +61,7 @@ from drone3d.contracts import (
     ProvenanceAvailability,
     ReconstructionAlgorithmIdentity,
     ReconstructionArtifactKind,
+    ReconstructionFailureReason,
     ReconstructionGeometryRepresentation,
     RequiredCalibrationCriterion,
     RequiredGeometryCriterion,
@@ -55,14 +71,62 @@ from drone3d.contracts import (
     RPEFrameInterval,
     ScaleStatus,
     CoordinateFrame,
+    ChannelLayout,
+    ClockDomain,
+    ColorSpace,
+    CameraCalibration,
+    DataProvenance,
+    DistortionModel,
+    LensDistortion,
+    RigidTransform,
+    EvaluationConfiguration,
+    EvaluationInputValidationReport,
+    EvaluationPoseDirection,
+    EvaluationReport,
+    EvaluationReportStatus,
+    EvaluationRequest,
+    EvaluationRequestStatus,
+    EvaluationTrajectorySource,
+    EvaluationTranslationUnit,
+    GroundTruthReference,
+    ImageFrameMetadata,
+    ImageResolution,
+    MetricAggregateReport,
+    MetricResult,
+    MetricStatus,
+    PixelFormat,
+    QuantileValue,
+    PredictionReference,
+    ReconstructionInputSelection,
+    ReconstructionStatus,
+    Timestamp,
+    TimestampAssociation,
+    TimestampSemantics,
     canonical_benchmark_json,
+    BenchmarkTrialStatus,
+    AggregationComparabilityStatus,
+    AggregationStatus,
+    FrameCorrespondence,
+    FrameCorrespondenceReport,
+    MetricAlignment,
+    MinimumSuccessfulTrialsCriterion,
+    MetricComparabilityMetadata,
+    BenchmarkOutputUnit,
+    MetricTrialEligibilityStatus,
+    TrialAggregationClassification,
+    BenchmarkAggregationResult,
+    benchmark_aggregation_result_sha256,
+    validate_benchmark_trial_transition,
 )
 from drone3d.api.state import (
     ApplicationResultStore,
     ApplicationStateError,
+    BenchmarkAggregationConflictError,
+    BenchmarkAggregationIntegrityError,
     BenchmarkDefinitionIntegrityError,
 )
 from drone3d.datasets import DatasetStore
+from drone3d.datasets.models import ObservationKind
 from drone3d.datasets.reconstruction import (
     ReconstructionAdapterCapabilities,
     ReconstructionAdapterIdentity,
@@ -786,3 +850,1073 @@ def test_planner_import_does_not_load_optional_numeric_frameworks():
         text=True,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+def test_execution_api_exports_trial_lifecycle_and_deterministic_identity():
+    plan_digest = "a" * 64
+    trial_id, attempt_id = benchmark_trial_identity(plan_digest, "variant-a")
+
+    assert trial_id == benchmark_trial_identity(plan_digest, "variant-a")[0]
+    assert attempt_id == f"{trial_id}.attempt-1"
+    assert all((
+        BenchmarkExecutionError,
+        BenchmarkPlanRevalidator,
+        BenchmarkTrialExecutionService,
+        BenchmarkTrialMaterializer,
+        CatalogReconstructionExecutionFactory,
+    ))
+    validate_benchmark_trial_transition(BenchmarkTrialStatus.PENDING, BenchmarkTrialStatus.RUNNING)
+    with pytest.raises(ValueError, match="cannot transition"):
+        validate_benchmark_trial_transition(BenchmarkTrialStatus.SUCCEEDED, BenchmarkTrialStatus.RUNNING)
+
+
+def _materialization_fixture(
+    tmp_path,
+    *,
+    metric_required=False,
+    acceptance_criteria=(),
+    variant_ids=("variant-a",),
+    checkpoint_by_variant=None,
+):
+    definition = _definition(
+        metrics=(BenchmarkMetricSpecification(
+            metric_id="rpe",
+            definition_version="1.0",
+            configuration=BenchmarkMetricConfiguration(
+                alignment_mode=AlignmentMode.NONE,
+                frame_interval=RPEFrameInterval.CONSECUTIVE_CORRESPONDENCES,
+            ),
+            required=metric_required,
+        ),),
+        acceptance_criteria=acceptance_criteria,
+    )
+    store = ApplicationResultStore(tmp_path / "benchmark-state.sqlite3")
+    store.register_benchmark_definition(definition)
+
+    class Reader:
+        def __init__(self):
+            self.observations = {}
+            self.calibration = CameraCalibration(
+                calibration_id="calibration-a",
+                camera_id="camera-a",
+                resolution=ImageResolution(width=64, height=48),
+                intrinsic_matrix=((50.0, 0.0, 32.0), (0.0, 50.0, 24.0), (0.0, 0.0, 1.0)),
+                distortion=LensDistortion(model=DistortionModel.NONE, coefficients=()),
+                camera_to_body=RigidTransform(
+                    source_frame=CoordinateFrame.CAMERA_OPTICAL,
+                    destination_frame=CoordinateFrame.DRONE_BODY_FLU,
+                    matrix=(
+                        (1.0, 0.0, 0.0, 0.0),
+                        (0.0, 1.0, 0.0, 0.0),
+                        (0.0, 0.0, 1.0, 0.0),
+                        (0.0, 0.0, 0.0, 1.0),
+                    ),
+                ),
+                provenance=DataProvenance.DIRECTLY_MEASURED,
+            )
+            for index, frame_id in enumerate(("frame-a", "frame-b")):
+                metadata = ImageFrameMetadata(
+                    frame_id=frame_id,
+                    sequence_number=index,
+                    capture_timestamp=TimestampAssociation(source_timestamp=Timestamp(
+                        value_ns=index + 1,
+                        clock_domain=ClockDomain.DEVICE,
+                        semantics=TimestampSemantics.CAPTURE,
+                        clock_id="camera-clock",
+                    )),
+                    resolution=ImageResolution(width=64, height=48),
+                    pixel_format=PixelFormat.RGB8,
+                    color_space=ColorSpace.SRGB,
+                    channel_layout=ChannelLayout.RGB,
+                    camera_id="camera-a",
+                )
+                self.observations[frame_id] = SimpleNamespace(
+                    dataset_id="dataset-a",
+                    import_id="import-a",
+                    observation_id=frame_id,
+                    record=metadata,
+                    payload=SimpleNamespace(
+                        source_path=f"payloads/{frame_id}.png",
+                        sha256=("a" if index == 0 else "b") * 64,
+                    ),
+                )
+
+        def get_observation(self, kind, observation_id):
+            if kind is ObservationKind.CAMERA_CALIBRATION:
+                assert observation_id == "calibration-a"
+                return SimpleNamespace(record=self.calibration)
+            assert kind is ObservationKind.IMAGE_FRAME
+            return self.observations[observation_id]
+
+    reader = Reader()
+
+    class Resolver(_DatasetResolver):
+        def reader_for(self, dataset_id, import_id=None):
+            assert dataset_id == "dataset-a"
+            assert import_id == "import-a"
+            return reader
+
+    resolver = Resolver({"dataset-a": _dataset_snapshot(calibration_count=1)})
+    planner = BenchmarkExperimentPlanner(
+        definition_registry=store,
+        dataset_resolver=resolver,
+        adapter_catalog=ReconstructionAdapterCatalog((
+            _adapter(supports_calibration=True, requires_calibration=False),
+        )),
+        metric_engine=MetricEngine(),
+    )
+    experiment = _experiment(
+        definition,
+        variants=tuple(
+            _variant(
+                variant_id=variant_id,
+                checkpoint_sha256=(checkpoint_by_variant or {}).get(variant_id, "a" * 64),
+            )
+            for variant_id in variant_ids
+        ),
+    ).model_copy(update={
+        "execution_intent": BenchmarkExecutionIntent.EXECUTE,
+    })
+    plan = planner.plan(experiment)
+    assert plan.status is BenchmarkPlanningStatus.VALID
+    store.record_benchmark_plan(plan)
+    selection = ReconstructionInputSelection(
+        dataset_id="dataset-a",
+        import_id="import-a",
+        image_observation_ids=("frame-a", "frame-b"),
+        calibration_observation_id="calibration-a",
+    )
+    materializer = BenchmarkTrialMaterializer(
+        state_store=store,
+        planner=planner,
+        dataset_resolver=resolver,
+    )
+    return store, experiment, plan, selection, materializer
+
+
+def test_trial_materialization_persists_exact_sources_and_prevents_duplicates(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+
+    trials = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )
+
+    trial = trials[0]
+    expected_trial_id, expected_attempt_id = benchmark_trial_identity(
+        plan.plan_sha256,
+        "variant-a",
+    )
+    assert trial.trial_id == expected_trial_id
+    assert trial.attempt_id == expected_attempt_id
+    assert trial.status is BenchmarkTrialStatus.PENDING
+    assert trial.evaluation_required is False
+    assert tuple(item.observation_id for item in trial.source_references) == selection.image_observation_ids
+    assert trial.dataset.import_id == plan.variants[0].resolved_dataset.import_id
+    assert store.get_benchmark_trial(trial.trial_id) == trial
+    with pytest.raises(ApplicationStateError, match="already exists"):
+        materializer.materialize(
+            plan.plan_sha256,
+            experiment,
+            {"variant-a": selection},
+        )
+
+
+def test_interrupted_trial_recovery_distinguishes_pending_and_unknown_and_freezes_terminal(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+
+    running = trial.model_copy(update={
+        "status": BenchmarkTrialStatus.RUNNING,
+        "started_at": datetime.now(timezone.utc),
+    })
+    store.update_benchmark_trial(
+        trial.trial_id,
+        running,
+        expected_status=BenchmarkTrialStatus.PENDING,
+    )
+    recovery = store.recover_interrupted_benchmark_trials()
+    recovered = store.get_benchmark_trial(trial.trial_id)
+
+    assert recovery.recoverable_pending_trial_ids == ()
+    assert recovery.outcome_unknown_trial_ids == (trial.trial_id,)
+    assert recovered.status is BenchmarkTrialStatus.OUTCOME_UNKNOWN
+    assert recovered.reconstruction_run_id is None
+    with pytest.raises(ApplicationStateError, match="terminal benchmark trials are immutable"):
+        store.update_benchmark_trial(
+            trial.trial_id,
+            recovered.model_copy(update={"status": BenchmarkTrialStatus.RUNNING}),
+        )
+
+
+def test_schema_v6_to_v7_preserves_persisted_trial_records(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    with sqlite3.connect(store.path) as connection:
+        stored_trial_json = connection.execute(
+            "SELECT trial_json FROM benchmark_trials WHERE trial_id=?",
+            (trial.trial_id,),
+        ).fetchone()[0]
+        connection.execute("DROP TABLE benchmark_aggregates")
+        connection.execute("PRAGMA user_version = 6")
+
+    migrated = ApplicationResultStore(store.path)
+
+    assert migrated.get_benchmark_trial(trial.trial_id) == trial
+    with sqlite3.connect(store.path) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute(
+            "SELECT trial_json FROM benchmark_trials WHERE trial_id=?",
+            (trial.trial_id,),
+        ).fetchone()[0] == stored_trial_json
+        assert connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='benchmark_aggregates'"
+        ).fetchone()[0] == 1
+
+
+class _MemoryTrialStore:
+    def __init__(self, trial, plan):
+        self.trial = trial
+        self.plan = plan
+
+    def get_benchmark_trial(self, trial_id):
+        return self.trial if trial_id == self.trial.trial_id else None
+
+    def get_benchmark_plan(self, plan_sha256):
+        return self.plan if plan_sha256 == self.plan.plan_sha256 else None
+
+    def update_benchmark_trial(self, trial_id, updated, *, expected_status=None):
+        if expected_status is not None and self.trial.status is not expected_status:
+            raise AssertionError("unexpected trial state during execution")
+        self.trial = updated
+
+    def record_evaluation(self, report):
+        return report.evaluation_id
+
+
+def _execute_materialized_trial(
+    store,
+    plan,
+    trial,
+    reconstruction_result,
+    *,
+    evaluation_service=None,
+    evaluation_request_factory=None,
+):
+    memory_store = _MemoryTrialStore(trial, plan)
+
+    class ReconstructionService:
+        def execute(self, _selection):
+            return "reconstruction-run-a", reconstruction_result
+
+    service = BenchmarkTrialExecutionService(
+        state_store=memory_store,
+        plan_store=store,
+        plan_validator=SimpleNamespace(validate=lambda current_plan: current_plan.validation),
+        reconstruction_service_factory=lambda _trial: ReconstructionService(),
+        evaluation_service=evaluation_service,
+        evaluation_request_factory=evaluation_request_factory or (
+            lambda current_trial, run_id, _result: SimpleNamespace(
+                dataset_id=current_trial.dataset.dataset_id,
+                reconstruction_run_id=run_id,
+            )
+        ) if evaluation_service is not None else None,
+    )
+    return service.execute_trial(trial.trial_id)
+
+
+def test_execution_reports_reconstruction_only_success_and_preserves_failed_run_reference(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    succeeded = SimpleNamespace(
+        status=ReconstructionStatus.SUCCEEDED,
+        issues=(),
+        metadata=SimpleNamespace(execution_environment=SimpleNamespace(
+            backend="cpu",
+            dependency_versions={"synthetic-backend": "1.0"},
+        )),
+        artifacts=(),
+    )
+
+    completed = _execute_materialized_trial(store, plan, trial, succeeded)
+
+    assert completed.status is BenchmarkTrialStatus.SUCCEEDED
+    assert completed.reconstruction_run_id == "reconstruction-run-a"
+    assert completed.evaluation_run_id is None
+    assert any(item.code == "evaluation_not_required" for item in completed.warnings)
+    execution_facts = {fact.field: fact for fact in completed.execution_provenance.facts}
+    assert execution_facts[BenchmarkProvenanceField.BACKEND].value == "cpu"
+    assert execution_facts[BenchmarkProvenanceField.DEPENDENCY_VERSIONS].value == (
+        '{"synthetic-backend":"1.0"}'
+    )
+
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path / "failed")
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    failed = SimpleNamespace(
+        status=ReconstructionStatus.FAILED,
+        issues=(SimpleNamespace(
+            reason=ReconstructionFailureReason.POSE_RECOVERY_FAILED,
+            message="Synthetic reconstruction failure.",
+        ),),
+        metadata=None,
+        artifacts=(),
+    )
+
+    completed = _execute_materialized_trial(store, plan, trial, failed)
+
+    assert completed.status is BenchmarkTrialStatus.FAILED
+    assert completed.reconstruction_run_id == "reconstruction-run-a"
+    assert completed.failures[0].code == "pose_recovery_failed"
+
+
+def test_required_evaluation_failure_cannot_report_success(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+    )
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    succeeded = SimpleNamespace(
+        status=ReconstructionStatus.SUCCEEDED,
+        issues=(),
+        metadata=None,
+        artifacts=(),
+    )
+
+    class FailedEvaluationService:
+        def execute(self, *_args, **_kwargs):
+            raise RuntimeError("Synthetic metric execution failure.")
+
+    completed = _execute_materialized_trial(
+        store,
+        plan,
+        trial,
+        succeeded,
+        evaluation_service=FailedEvaluationService(),
+    )
+
+    assert completed.status is BenchmarkTrialStatus.FAILED
+    assert completed.reconstruction_run_id == "reconstruction-run-a"
+    assert completed.evaluation_run_id is None
+    assert completed.failures[0].code == "evaluation_execution_or_persistence_failed"
+
+
+def test_full_trial_captures_successful_evaluation_report_and_metric_configuration(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+    )
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    reconstruction = SimpleNamespace(
+        status=ReconstructionStatus.SUCCEEDED,
+        issues=(),
+        metadata=None,
+        artifacts=(),
+    )
+
+    class EvaluationService:
+        def execute(self, request, *, metric_ids, metric_configuration):
+            self.call = (request, tuple(metric_ids), metric_configuration)
+            result = MetricResult(
+                metric_id="rpe",
+                metric_name="Relative Pose Error",
+                metric_version="1.0",
+                evaluation_id=request.evaluation_id,
+                status=MetricStatus.SUCCESS,
+                numeric_result={"rpe_translation_mean_m": 0.1},
+                output_unit="m",
+                valid_sample_count=2,
+            )
+            return EvaluationReport(
+                evaluation_id=request.evaluation_id,
+                created_at="2026-12-07T00:00:00+00:00",
+                request=request,
+                status=EvaluationReportStatus.SUCCEEDED,
+                validation=EvaluationInputValidationReport(status=EvaluationRequestStatus.VALID),
+                metric_report=MetricAggregateReport(
+                    evaluation_id=request.evaluation_id,
+                    results=(result,),
+                ),
+            )
+
+    evaluation_service = EvaluationService()
+
+    def evaluation_request(current_trial, run_id, _result):
+        dataset_id = current_trial.dataset.dataset_id
+        return EvaluationRequest(
+            evaluation_id="evaluation-run-a",
+            dataset_id=dataset_id,
+            dataset_import_id=current_trial.dataset.import_id,
+            reconstruction_run_id=run_id,
+            ground_truth=GroundTruthReference(
+                ground_truth_id="truth-a",
+                dataset_id=dataset_id,
+                dataset_import_id=current_trial.dataset.import_id,
+                frame_ids=("frame-a", "frame-b"),
+                coordinate_frame=CoordinateFrame.WORLD_ENU,
+                pose_direction=EvaluationPoseDirection.CAMERA_TO_WORLD,
+                translation_unit=EvaluationTranslationUnit.METER,
+                scale_status=ScaleStatus.METRIC,
+            ),
+            prediction=PredictionReference(
+                reconstruction_run_id=run_id,
+                dataset_id=dataset_id,
+                dataset_import_id=current_trial.dataset.import_id,
+                frame_ids=("frame-a", "frame-b"),
+                trajectory_source=EvaluationTrajectorySource.RECONSTRUCTION_ARTIFACT,
+                coordinate_frame=CoordinateFrame.WORLD_ENU,
+                pose_direction=EvaluationPoseDirection.CAMERA_TO_WORLD,
+                translation_unit=EvaluationTranslationUnit.METER,
+                scale_status=ScaleStatus.METRIC,
+            ),
+            configuration=EvaluationConfiguration(
+                require_exact_frame_coverage=True,
+                minimum_correspondence_count=2,
+            ),
+        )
+
+    completed = _execute_materialized_trial(
+        store,
+        plan,
+        trial,
+        reconstruction,
+        evaluation_service=evaluation_service,
+        evaluation_request_factory=evaluation_request,
+    )
+
+    request, metric_ids, configuration = evaluation_service.call
+    assert completed.status is BenchmarkTrialStatus.SUCCEEDED
+    assert completed.reconstruction_run_id == "reconstruction-run-a"
+    assert completed.evaluation_run_id == "evaluation-run-a"
+    assert completed.evaluation_report_sha256 is not None
+    assert metric_ids == ("rpe",)
+    assert configuration["rpe"]["alignment"] == "none"
+    assert configuration["rpe"]["frame_interval"] == "consecutive_correspondences"
+    assert request.reconstruction_run_id == completed.reconstruction_run_id
+
+
+def _successful_evaluation_report(plan, evaluation_id, reconstruction_run_id, *, frames=("frame-a", "frame-b"), value=1.0):
+    dataset_id = plan.variants[0].resolved_dataset.dataset_id
+    request = EvaluationRequest(
+        evaluation_id=evaluation_id,
+        dataset_id=dataset_id,
+        dataset_import_id=plan.variants[0].resolved_dataset.import_id,
+        reconstruction_run_id=reconstruction_run_id,
+        ground_truth=GroundTruthReference(
+            ground_truth_id="truth-a",
+            dataset_id=dataset_id,
+            dataset_import_id=plan.variants[0].resolved_dataset.import_id,
+            frame_ids=frames,
+            coordinate_frame=CoordinateFrame.WORLD_ENU,
+            pose_direction=EvaluationPoseDirection.CAMERA_TO_WORLD,
+            translation_unit=EvaluationTranslationUnit.METER,
+            scale_status=ScaleStatus.METRIC,
+        ),
+        prediction=PredictionReference(
+            reconstruction_run_id=reconstruction_run_id,
+            dataset_id=dataset_id,
+            dataset_import_id=plan.variants[0].resolved_dataset.import_id,
+            frame_ids=frames,
+            trajectory_source=EvaluationTrajectorySource.RECONSTRUCTION_ARTIFACT,
+            coordinate_frame=CoordinateFrame.WORLD_ENU,
+            pose_direction=EvaluationPoseDirection.CAMERA_TO_WORLD,
+            translation_unit=EvaluationTranslationUnit.METER,
+            scale_status=ScaleStatus.METRIC,
+        ),
+        configuration=plan.effective_evaluation_configuration,
+    )
+    configuration = BenchmarkTrialExecutionService._metric_configuration(
+        plan.metrics[0].effective_configuration
+    )
+    result = MetricResult(
+        metric_id="rpe",
+        metric_name="Relative Pose Error",
+        metric_version="1.0",
+        evaluation_id=evaluation_id,
+        status=MetricStatus.SUCCESS,
+        numeric_result={
+            "rpe_translation_mean_m": value,
+            "rpe_translation_rmse_m": value,
+            "rpe_rotation_mean_deg": value / 2,
+            "rpe_rotation_rmse_deg": value / 2,
+        },
+        output_unit="m_and_deg",
+        valid_sample_count=2,
+        alignment=MetricAlignment(mode=AlignmentMode.NONE),
+        configuration=configuration,
+    )
+    return EvaluationReport(
+        evaluation_id=evaluation_id,
+        created_at="2026-12-07T00:00:00+00:00",
+        request=request,
+        status=EvaluationReportStatus.SUCCEEDED,
+        validation=EvaluationInputValidationReport(
+            status=EvaluationRequestStatus.VALID,
+            correspondence=FrameCorrespondenceReport(correspondences=tuple(
+                FrameCorrespondence(
+                    frame_id=frame_id,
+                    prediction_source_index=index,
+                    ground_truth_source_index=index,
+                )
+                for index, frame_id in enumerate(frames)
+            )),
+        ),
+        metric_report=MetricAggregateReport(evaluation_id=evaluation_id, results=(result,)),
+    )
+
+
+class _AggregationMemoryStore:
+    def __init__(self, state_store, plan, trials, values=()):
+        self.state_store = state_store
+        self.plan = plan
+        self.trials = tuple(trials)
+        self.reports = {}
+        self.reconstructions = {}
+        self.aggregates = {}
+        for index, trial in enumerate(self.trials):
+            if index >= len(values):
+                continue
+            value = values[index]
+            evaluation_id = f"aggregation-evaluation-{index}"
+            reconstruction_id = f"aggregation-reconstruction-{index}"
+            completed = trial.model_copy(update={
+                "status": BenchmarkTrialStatus.SUCCEEDED,
+                "started_at": trial.created_at,
+                "completed_at": trial.created_at,
+                "reconstruction_run_id": reconstruction_id,
+                "evaluation_run_id": evaluation_id,
+                "evaluation_report_sha256": None,
+            })
+            report = _successful_evaluation_report(
+                plan,
+                evaluation_id,
+                reconstruction_id,
+                value=value,
+            )
+            completed = completed.model_copy(update={
+                "evaluation_report_sha256": sha256(
+                    canonical_benchmark_json(report).encode("utf-8")
+                ).hexdigest(),
+            })
+            self.trials = tuple(
+                completed if existing.trial_id == trial.trial_id else existing
+                for existing in self.trials
+            )
+            self.reports[evaluation_id] = report
+            self.reconstructions[reconstruction_id] = SimpleNamespace(
+                status=ReconstructionStatus.SUCCEEDED,
+                metadata=SimpleNamespace(
+                    scale_status=ScaleStatus.METRIC,
+                    geometry_representations=(ReconstructionGeometryRepresentation.CAMERA_TRAJECTORY,),
+                ),
+            )
+
+    def get_benchmark_plan(self, plan_sha256):
+        return self.plan if self.plan.plan_sha256 == plan_sha256 else None
+
+    def resolve_benchmark_definition(self, reference):
+        return self.state_store.resolve_benchmark_definition(reference)
+
+    def list_benchmark_trials_for_experiment(self, _experiment_id):
+        return self.trials
+
+    def get_evaluation_report(self, evaluation_id):
+        return self.reports.get(evaluation_id)
+
+    def get_reconstruction_result(self, run_id):
+        return self.reconstructions.get(run_id)
+
+    def record_benchmark_aggregate(self, result):
+        previous = self.aggregates.get(result.aggregation_id)
+        if previous is not None and previous.result_sha256 != result.result_sha256:
+            raise AssertionError("aggregate identity changed its content")
+        self.aggregates[result.aggregation_id] = result
+        return result.aggregation_id
+
+
+def test_aggregation_statistics_are_deterministic_and_group_only_compatible_trials(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+        variant_ids=("variant-a", "variant-b"),
+    )
+    trials = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection, "variant-b": selection},
+    )
+    memory = _AggregationMemoryStore(store, plan, trials, values=(1.0, 3.0))
+    service = BenchmarkAggregationService(memory)
+    request = BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+        configuration=BenchmarkAggregationConfiguration(
+            quantile_probabilities=(0.25, 0.5, 0.75),
+        ),
+    )
+
+    result = service.aggregate(request)
+    repeated = service.aggregate(request)
+
+    assert result.result_sha256 == repeated.result_sha256
+    assert result.aggregation_id == repeated.aggregation_id
+    assert result.aggregation_status is AggregationStatus.COMPLETE, [
+        (item.status, item.reason) for item in result.metric_eligibility
+    ]
+    group = result.metric_groups[0]
+    assert group.comparability is AggregationComparabilityStatus.DIRECTLY_COMPARABLE
+    assert tuple(item.trial_id for item in group.sources) == tuple(sorted(item.trial_id for item in trials))
+    translation = next(item for item in group.distributions if item.value_id == "rpe_translation_mean_m")
+    assert (translation.count, translation.mean, translation.median, translation.minimum, translation.maximum) == (2, 2.0, 2.0, 1.0, 3.0)
+    assert translation.standard_deviation == 1.0
+    assert tuple((item.probability, item.value) for item in translation.quantiles) == (
+        (0.25, 1.5),
+        (0.5, 2.0),
+        (0.75, 2.5),
+    )
+
+
+def test_different_model_identities_remain_separate_comparable_subgroups(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+        variant_ids=("variant-a", "variant-b"),
+        checkpoint_by_variant={"variant-b": "b" * 64},
+    )
+    trials = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection, "variant-b": selection},
+    )
+    result = BenchmarkAggregationService(
+        _AggregationMemoryStore(store, plan, trials, values=(1.0, 3.0))
+    ).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+
+    assert len(result.metric_groups) == 2
+    assert all(
+        group.comparability is AggregationComparabilityStatus.COMPARABLE_WITHIN_SUBGROUP
+        for group in result.metric_groups
+    )
+    assert all(len(group.sources) == 1 for group in result.metric_groups)
+    assert any(
+        decision.status is AggregationComparabilityStatus.COMPARABLE_WITHIN_SUBGROUP
+        for decision in result.comparability.decisions
+    )
+
+
+def test_aggregation_acceptance_uses_available_evidence_and_keeps_unknown_trials_distinct(tmp_path):
+    acceptance = (
+        MinimumSuccessfulTrialsCriterion(kind="minimum_successful_trials", minimum=2),
+        RequiredSuccessfulMetricsCriterion(kind="required_successful_metrics", metric_ids=("rpe",)),
+        BenchmarkAcceptanceCriterion(
+            metric_id="rpe",
+            value_id="rpe_translation_mean_m",
+            operator=AcceptanceOperator.LESS_THAN,
+            threshold=2.0,
+            unit="m",
+        ),
+    )
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+        acceptance_criteria=acceptance,
+        variant_ids=("variant-a", "variant-b"),
+    )
+    trials = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection, "variant-b": selection},
+    )
+    memory = _AggregationMemoryStore(store, plan, trials, values=(1.0, 3.0))
+    result = BenchmarkAggregationService(memory).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+
+    assert result.acceptance_status is AcceptanceSummaryStatus.FAILED
+    assert result.acceptance_outcomes[0].status is AcceptanceOutcomeStatus.PASSED
+    assert result.acceptance_outcomes[1].status is AcceptanceOutcomeStatus.PASSED
+    assert result.acceptance_outcomes[2].status is AcceptanceOutcomeStatus.FAILED
+
+    unknown_trials = tuple(trial.model_copy(update={"status": BenchmarkTrialStatus.OUTCOME_UNKNOWN}) for trial in trials)
+    unknown_store = _AggregationMemoryStore(store, plan, unknown_trials)
+    unknown_result = BenchmarkAggregationService(unknown_store).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+    assert all(item.classification is TrialAggregationClassification.OUTCOME_UNKNOWN for item in unknown_result.trial_eligibility)
+    assert all(item.status is MetricTrialEligibilityStatus.INCOMPLETE for item in unknown_result.metric_eligibility)
+    assert unknown_result.metric_groups[0].distributions == ()
+    assert unknown_result.acceptance_status is AcceptanceSummaryStatus.INDETERMINATE
+
+
+def test_aggregate_evaluates_coverage_geometry_scale_and_provenance_criteria(tmp_path):
+    acceptance = (
+        MinimumFrameCoverageCriterion(kind="minimum_frame_coverage", minimum_fraction=1.0),
+        RequiredGeometryCriterion(
+            kind="required_geometry",
+            representations=(ReconstructionGeometryRepresentation.CAMERA_TRAJECTORY,),
+        ),
+        RequiredScaleCriterion(kind="required_scale_status", statuses=(ScaleStatus.METRIC,)),
+        RequiredProvenanceCriterion(
+            kind="required_provenance_fields",
+            fields=(BenchmarkProvenanceField.CHECKPOINT_SHA256,),
+        ),
+        RequiredCalibrationCriterion(kind="required_calibration"),
+    )
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+        acceptance_criteria=acceptance,
+    )
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    memory = _AggregationMemoryStore(store, plan, (trial,), values=(2.0,))
+
+    result = BenchmarkAggregationService(memory).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+
+    assert tuple(item.status for item in result.acceptance_outcomes) == (
+        AcceptanceOutcomeStatus.PASSED,
+        AcceptanceOutcomeStatus.PASSED,
+        AcceptanceOutcomeStatus.PASSED,
+        AcceptanceOutcomeStatus.PASSED,
+        AcceptanceOutcomeStatus.PASSED,
+    )
+
+
+def test_single_observation_statistics_define_zero_deviation_and_configured_quantiles(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+    )
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    result = BenchmarkAggregationService(
+        _AggregationMemoryStore(store, plan, (trial,), values=(2.0,))
+    ).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+        configuration=BenchmarkAggregationConfiguration(quantile_probabilities=(0.5,)),
+    ))
+
+    translation = next(
+        item for item in result.metric_groups[0].distributions
+        if item.value_id == "rpe_translation_mean_m"
+    )
+    assert translation.count == 1
+    assert translation.standard_deviation == 0.0
+    assert translation.quantiles == (QuantileValue(probability=0.5, value=2.0),)
+
+
+@pytest.mark.parametrize(
+    ("metric_status", "expected_status", "numeric_result"),
+    [
+        (MetricStatus.PARTIAL, MetricTrialEligibilityStatus.PARTIAL, {"rpe_translation_mean_m": 1.0}),
+        (MetricStatus.INVALID_INPUT, MetricTrialEligibilityStatus.INVALID, {}),
+        (MetricStatus.NOT_SUPPORTED, MetricTrialEligibilityStatus.UNSUPPORTED, {}),
+        (MetricStatus.SUCCESS, MetricTrialEligibilityStatus.INVALID, {"rpe_translation_mean_m": float("nan")}),
+    ],
+)
+def test_incomplete_metric_values_are_never_pooled(
+    tmp_path,
+    metric_status,
+    expected_status,
+    numeric_result,
+):
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+    )
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    memory = _AggregationMemoryStore(store, plan, (trial,), values=(2.0,))
+    report = next(iter(memory.reports.values()))
+    metric_result = report.metric_report.results[0].model_copy(update={
+        "status": metric_status,
+        "numeric_result": numeric_result,
+    })
+    changed_report = report.model_copy(update={
+        "metric_report": report.metric_report.model_copy(update={"results": (metric_result,)}),
+    })
+    memory.reports[report.evaluation_id] = changed_report
+    memory.trials = (memory.trials[0].model_copy(update={
+        "evaluation_report_sha256": (
+            None
+            if any(not math.isfinite(value) for value in numeric_result.values())
+            else sha256(canonical_benchmark_json(changed_report).encode("utf-8")).hexdigest()
+        ),
+    }),)
+
+    result = BenchmarkAggregationService(memory).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+
+    assert result.metric_eligibility[0].status is expected_status
+    assert result.metric_groups[0].distributions == ()
+
+
+def test_missing_evaluation_report_is_explicit_and_never_aggregated(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+    )
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    memory = _AggregationMemoryStore(store, plan, (trial,), values=(2.0,))
+    memory.reports.clear()
+
+    result = BenchmarkAggregationService(memory).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+
+    assert result.metric_eligibility[0].status is MetricTrialEligibilityStatus.MISSING
+    assert result.metric_eligibility[0].reason
+    assert result.metric_groups[0].distributions == ()
+
+
+def test_reconstruction_only_trial_does_not_infer_optional_metric_values(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    memory = _AggregationMemoryStore(store, plan, (trial,))
+    completed = trial.model_copy(update={
+        "status": BenchmarkTrialStatus.SUCCEEDED,
+        "started_at": trial.created_at,
+        "completed_at": trial.created_at,
+        "reconstruction_run_id": "reconstruction-only-run",
+    })
+    memory.trials = (completed,)
+    memory.reconstructions["reconstruction-only-run"] = SimpleNamespace(
+        status=ReconstructionStatus.SUCCEEDED,
+        metadata=SimpleNamespace(
+            scale_status=ScaleStatus.UNKNOWN,
+            geometry_representations=(ReconstructionGeometryRepresentation.CAMERA_TRAJECTORY,),
+        ),
+    )
+
+    result = BenchmarkAggregationService(memory).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+
+    assert result.trial_eligibility[0].classification is TrialAggregationClassification.SUCCEEDED_ELIGIBLE
+    assert result.metric_eligibility[0].status is MetricTrialEligibilityStatus.MISSING
+    assert result.metric_groups[0].distributions == ()
+
+
+def test_partial_evaluation_keeps_trial_incomplete_but_classifies_metrics_individually(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+        acceptance_criteria=(
+            MinimumSuccessfulTrialsCriterion(kind="minimum_successful_trials", minimum=1),
+        ),
+    )
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    memory = _AggregationMemoryStore(store, plan, (trial,), values=(2.0,))
+    report = next(iter(memory.reports.values()))
+    partial_report = report.model_copy(update={"status": EvaluationReportStatus.PARTIAL})
+    memory.reports[report.evaluation_id] = partial_report
+    memory.trials = (memory.trials[0].model_copy(update={
+        "evaluation_report_sha256": sha256(
+            canonical_benchmark_json(partial_report).encode("utf-8")
+        ).hexdigest(),
+    }),)
+
+    result = BenchmarkAggregationService(memory).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+
+    assert result.trial_eligibility[0].classification is TrialAggregationClassification.INCOMPLETE
+    assert result.metric_eligibility[0].status is MetricTrialEligibilityStatus.ELIGIBLE
+    assert result.acceptance_outcomes[0].status is AcceptanceOutcomeStatus.INDETERMINATE
+    assert result.aggregation_status is AggregationStatus.PARTIAL
+
+
+@pytest.mark.parametrize(
+    ("status", "classification"),
+    [
+        (BenchmarkTrialStatus.FAILED, TrialAggregationClassification.FAILED),
+        (BenchmarkTrialStatus.INVALID, TrialAggregationClassification.INVALID),
+        (BenchmarkTrialStatus.CANCELLED, TrialAggregationClassification.CANCELLED),
+        (BenchmarkTrialStatus.NOT_SUPPORTED, TrialAggregationClassification.UNSUPPORTED),
+        (BenchmarkTrialStatus.OUTCOME_UNKNOWN, TrialAggregationClassification.OUTCOME_UNKNOWN),
+    ],
+)
+def test_non_successful_trial_lifecycles_remain_explicit_exclusions(tmp_path, status, classification):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0].model_copy(update={"status": status})
+    memory = _AggregationMemoryStore(store, plan, (trial,))
+    memory.trials = (trial,)
+
+    result = BenchmarkAggregationService(memory).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+
+    assert result.trial_eligibility[0].classification is classification
+    assert result.trial_eligibility[0].reason
+    assert result.metric_eligibility[0].status is MetricTrialEligibilityStatus.INCOMPLETE
+    assert result.metric_groups[0].distributions == ()
+
+
+def test_distribution_statistics_remain_finite_for_large_finite_samples(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(
+        tmp_path,
+        metric_required=True,
+        variant_ids=("variant-a", "variant-b"),
+    )
+    trials = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection, "variant-b": selection},
+    )
+    result = BenchmarkAggregationService(
+        _AggregationMemoryStore(store, plan, trials, values=(1e308, 1e308))
+    ).aggregate(BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    ))
+
+    translation = next(
+        item for item in result.metric_groups[0].distributions
+        if item.value_id == "rpe_translation_mean_m"
+    )
+    assert translation.mean == 1e308
+    assert translation.standard_deviation == 0.0
+    assert math.isfinite(translation.median)
+
+
+def test_empty_aggregate_persists_idempotently_and_rejects_tampered_payload(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )
+    request = BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    )
+    service = BenchmarkAggregationService(store)
+
+    result = service.aggregate(request)
+    repeated = service.aggregate(request)
+
+    assert result.aggregation_status is AggregationStatus.EMPTY
+    assert result.acceptance_status is AcceptanceSummaryStatus.NOT_APPLICABLE
+    assert result.aggregation_id == repeated.aggregation_id
+    assert store.get_benchmark_aggregate(result.aggregation_id) == result
+    assert store.list_benchmark_aggregates_for_experiment(plan.experiment_id) == (result,)
+    changed_provenance = BenchmarkProvenance(facts=tuple(
+        _fact(
+            fact.field,
+            "different-runtime" if fact.field is BenchmarkProvenanceField.RUNTIME_VERSION else fact.value,
+            fact.availability,
+            fact.reason,
+        )
+        for fact in result.provenance.facts
+    ))
+    changed = result.model_copy(update={"provenance": changed_provenance})
+    conflicting = BenchmarkAggregationResult.model_validate({
+        **changed.model_dump(mode="python"),
+        "result_sha256": benchmark_aggregation_result_sha256(changed),
+    })
+    with pytest.raises(BenchmarkAggregationConflictError, match="different content"):
+        store.record_benchmark_aggregate(conflicting)
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "UPDATE benchmark_aggregates SET aggregate_json='{}' WHERE aggregation_id=?",
+            (result.aggregation_id,),
+        )
+    with pytest.raises(BenchmarkAggregationIntegrityError, match="payload digest"):
+        store.get_benchmark_aggregate(result.aggregation_id)
+
+
+def test_changed_trial_snapshot_creates_a_distinct_immutable_aggregate(tmp_path):
+    store, experiment, plan, selection, materializer = _materialization_fixture(tmp_path)
+    trial = materializer.materialize(
+        plan.plan_sha256,
+        experiment,
+        {"variant-a": selection},
+    )[0]
+    request = BenchmarkAggregationRequest(
+        plan_sha256=plan.plan_sha256,
+        scope=BenchmarkAggregationScope.ALL_PLAN_TRIALS,
+    )
+    service = BenchmarkAggregationService(store)
+    pending_snapshot = service.aggregate(request)
+    running = trial.model_copy(update={
+        "status": BenchmarkTrialStatus.RUNNING,
+        "started_at": datetime.now(timezone.utc),
+    })
+    store.update_benchmark_trial(
+        trial.trial_id,
+        running,
+        expected_status=BenchmarkTrialStatus.PENDING,
+    )
+    store.recover_interrupted_benchmark_trials()
+
+    unknown_snapshot = service.aggregate(request)
+
+    assert unknown_snapshot.aggregation_id != pending_snapshot.aggregation_id
+    assert store.list_benchmark_aggregates_for_experiment(plan.experiment_id) == (
+        pending_snapshot,
+        unknown_snapshot,
+    )

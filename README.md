@@ -16,8 +16,10 @@ The local application supports:
    payload references, and supported PNG/JPEG previews.
 4. Running the existing dataset-quality checks with general, image-sequence,
    image+IMU, or pose-analysis readiness profiles.
-5. Running Pillow-backed still-image decoding and, with the optional `sfm` extra, calibrated CPU two-view Sparse SfM, reopening saved quality, and downloading verified JSON/PLY reconstruction artifacts
-   assessments and processing metadata without changing original dataset files.
+5. Running Pillow-backed still-image decoding and, with the optional `sfm`
+   extra, calibrated CPU two-view sparse SfM; reopening quality, processing,
+   and reconstruction history; and downloading verified JSON/PLY artifacts
+   without changing original dataset files.
 
 Quality and integrity reports do not establish reconstruction, SLAM, or
 algorithmic accuracy. Video decoding, Tello integration, reconstruction,
@@ -156,11 +158,17 @@ an unavailable adapter ID to receive an explicit failure. The model-independent
 adapter, canonical result, provenance, and evaluation boundaries are in
 [docs/RECONSTRUCTION_ARCHITECTURE.md](docs/RECONSTRUCTION_ARCHITECTURE.md).
 
-Phases 3.8A and 3.8B add model-independent benchmark contracts, a persistent
-versioned definition registry, and deterministic experiment planning with
-dataset/adapter/metric capability validation. Plans pin definition digests and
-reference existing reconstruction and evaluation records; they do not execute
-trials, evaluate metrics, aggregate statistics, or add API/frontend workflows. See
+Phases 3.8A through 3.8D add model-independent benchmark contracts, a persistent
+definition/plan/trial/aggregate store, deterministic trial execution through
+the existing reconstruction and evaluation services, and descriptive
+aggregation with explicit scientific comparability and acceptance outcomes.
+Trials pin exact plan, dataset revision, adapter/model identity, source frames,
+run references, artifacts, and available provenance. Aggregates preserve
+included and excluded trials, per-metric eligibility, comparability groups,
+statistics, and criterion evidence. Interrupted RUNNING trials become
+outcome-unknown and are not retried; neither execution nor aggregation claims
+exactly-once or crash-atomic behavior. Statistical significance, benchmark
+APIs, and frontend workflows remain deferred. See
 [docs/EVALUATION_BENCHMARK_ARCHITECTURE.md](docs/EVALUATION_BENCHMARK_ARCHITECTURE.md)
 for the audited domain model and deferred decisions.
 

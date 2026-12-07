@@ -44,6 +44,7 @@ from drone3d.contracts import (
     DatasetSelectionMode,
     BenchmarkEvaluationConfiguration,
     EvaluationPoseDirection,
+    EvaluationTranslationUnit,
     MetricComparabilityMetadata,
     MetricComparabilityReason,
     MetricComparabilityStatus,
@@ -218,6 +219,14 @@ def _metric_configuration(**updates):
         "dataset_schema_version": "1.0",
         "dataset_import_id": "import-a",
         "variant_id": "variant-a",
+        "translation_unit": EvaluationTranslationUnit.METER,
+        "evaluation_configuration": BenchmarkEvaluationConfiguration(
+            require_exact_frame_coverage=True,
+            minimum_correspondence_count=2,
+        ),
+        "prediction_frame_ids": ("frame-a", "frame-b"),
+        "ground_truth_frame_ids": ("frame-a", "frame-b"),
+        "matched_frame_ids": ("frame-a", "frame-b"),
     }
     values.update(updates)
     return MetricComparabilityMetadata(**values)
@@ -717,6 +726,76 @@ def test_distinct_model_variants_are_comparable_on_the_same_dataset_revision():
     assert report.status is MetricComparabilityStatus.COMPARABLE
     assert report.reasons == ()
     assert report.left_variant_id != report.right_variant_id
+
+
+@pytest.mark.parametrize(
+    ("field", "left_value", "right_value", "reason"),
+    [
+        (
+            "translation_unit",
+            EvaluationTranslationUnit.METER,
+            EvaluationTranslationUnit.RELATIVE_UNKNOWN,
+            MetricComparabilityReason.TRANSLATION_UNIT_MISMATCH,
+        ),
+        (
+            "prediction_frame_ids",
+            ("frame-a", "frame-b"),
+            ("frame-a", "frame-c"),
+            MetricComparabilityReason.PREDICTION_COVERAGE_MISMATCH,
+        ),
+        (
+            "ground_truth_frame_ids",
+            ("frame-a", "frame-b"),
+            ("frame-a", "frame-c"),
+            MetricComparabilityReason.GROUND_TRUTH_COVERAGE_MISMATCH,
+        ),
+        (
+            "matched_frame_ids",
+            ("frame-a", "frame-b"),
+            ("frame-a",),
+            MetricComparabilityReason.MATCHED_FRAME_SET_MISMATCH,
+        ),
+        (
+            "evaluation_configuration",
+            BenchmarkEvaluationConfiguration(
+                require_exact_frame_coverage=True,
+                minimum_correspondence_count=2,
+            ),
+            BenchmarkEvaluationConfiguration(
+                require_exact_frame_coverage=False,
+                minimum_correspondence_count=2,
+            ),
+            MetricComparabilityReason.EVALUATION_CONFIGURATION_MISMATCH,
+        ),
+    ],
+)
+def test_metric_comparability_accounts_for_units_and_frame_coverage(field, left_value, right_value, reason):
+    left = _observation()
+    right = _observation(variant_id="variant-b", evaluation_id="evaluation-b")
+    left_metadata = left.comparability.model_copy(update={field: left_value})
+    right_metadata = right.comparability.model_copy(update={field: right_value})
+
+    report = assess_metric_comparability(
+        left.model_copy(update={"comparability": left_metadata}),
+        right.model_copy(update={"comparability": right_metadata}),
+    )
+
+    assert report.status is MetricComparabilityStatus.INCOMPATIBLE
+    assert reason in report.reasons
+
+
+def test_missing_evaluation_or_coverage_metadata_is_not_comparable():
+    left = _observation()
+    right = _observation(variant_id="variant-b", evaluation_id="evaluation-b")
+    right_metadata = right.comparability.model_copy(update={"matched_frame_ids": None})
+
+    report = assess_metric_comparability(
+        left,
+        right.model_copy(update={"comparability": right_metadata}),
+    )
+
+    assert report.status is MetricComparabilityStatus.MISSING
+    assert report.reasons == (MetricComparabilityReason.MISSING_COMPARABILITY_METADATA,)
 
 
 def test_metric_configuration_comparison_preserves_integer_and_float_types():

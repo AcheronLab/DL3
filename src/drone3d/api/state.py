@@ -19,7 +19,7 @@ from drone3d.contracts.reconstruction import (
 )
 from drone3d.datasets.media import MediaProcessingResult
 from drone3d.datasets.quality import DatasetQualityReport
-from drone3d.contracts.evaluation import EvaluationReport, EvaluationReportStatus
+from drone3d.contracts.evaluation import EvaluationReport, EvaluationReportStatus, MetricStatus
 from drone3d.contracts.benchmark import (
     BenchmarkDiagnostic,
     BenchmarkDiagnosticSeverity,
@@ -42,8 +42,16 @@ from drone3d.contracts.benchmark_planning import (
     benchmark_experiment_plan_sha256,
     canonical_benchmark_plan_json,
 )
+from drone3d.contracts.benchmark_aggregation import (
+    BenchmarkAggregationRequest,
+    BenchmarkAggregationResult,
+    BenchmarkAggregationScope,
+    benchmark_aggregation_identity,
+    benchmark_aggregation_inputs_sha256,
+    benchmark_aggregation_result_sha256,
+)
 
-_STATE_SCHEMA_VERSION = 6
+_STATE_SCHEMA_VERSION = 7
 
 
 class ApplicationStateError(RuntimeError):
@@ -56,6 +64,14 @@ class BenchmarkDefinitionConflictError(ApplicationStateError):
 
 class BenchmarkDefinitionIntegrityError(ApplicationStateError):
     """A stored benchmark definition or plan failed integrity validation."""
+
+
+class BenchmarkAggregationIntegrityError(ApplicationStateError):
+    """A stored aggregate or one of its referenced records failed validation."""
+
+
+class BenchmarkAggregationConflictError(ApplicationStateError):
+    """An aggregate identity is already stored with different content."""
 
 
 class ApplicationResultStore:
@@ -80,7 +96,7 @@ class ApplicationResultStore:
                         "unversioned application state database contains tables"
                     )
                 self._create_tables(connection)
-            elif version in (1, 2, 3, 4, 5):
+            elif version in (1, 2, 3, 4, 5, 6):
                 if version == 1:
                     connection.execute(
                         "CREATE TABLE IF NOT EXISTS quality_reports ("
@@ -103,6 +119,7 @@ class ApplicationResultStore:
                 if version <= 4:
                     self._create_benchmark_tables(connection)
                 self._create_benchmark_trial_table(connection)
+                self._create_benchmark_aggregate_table(connection)
             elif version != _STATE_SCHEMA_VERSION:
                 raise ApplicationStateError(
                     f"unsupported application state schema version: {version}"
@@ -172,6 +189,23 @@ class ApplicationResultStore:
                     "trial_json",
                 },
             )
+            self._validate_table(
+                connection,
+                "benchmark_aggregates",
+                {
+                    "aggregation_id",
+                    "plan_sha256",
+                    "benchmark_id",
+                    "benchmark_version",
+                    "definition_sha256",
+                    "experiment_id",
+                    "schema_version",
+                    "created_at",
+                    "result_sha256",
+                    "payload_sha256",
+                    "aggregate_json",
+                },
+            )
             if version != _STATE_SCHEMA_VERSION:
                 connection.execute(f"PRAGMA user_version = {_STATE_SCHEMA_VERSION}")
             connection.commit()
@@ -207,6 +241,7 @@ class ApplicationResultStore:
         )
         ApplicationResultStore._create_benchmark_tables(connection)
         ApplicationResultStore._create_benchmark_trial_table(connection)
+        ApplicationResultStore._create_benchmark_aggregate_table(connection)
 
     @staticmethod
     def _create_benchmark_tables(connection: sqlite3.Connection) -> None:
@@ -246,6 +281,23 @@ class ApplicationResultStore:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS benchmark_trials_history_idx "
             "ON benchmark_trials(experiment_id, created_at, trial_id)"
+        )
+
+    @staticmethod
+    def _create_benchmark_aggregate_table(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS benchmark_aggregates ("
+            "aggregation_id TEXT PRIMARY KEY, plan_sha256 TEXT NOT NULL, "
+            "benchmark_id TEXT NOT NULL, benchmark_version TEXT NOT NULL, "
+            "definition_sha256 TEXT NOT NULL, experiment_id TEXT NOT NULL, "
+            "schema_version TEXT NOT NULL, created_at TEXT NOT NULL, "
+            "result_sha256 TEXT NOT NULL, payload_sha256 TEXT NOT NULL, "
+            "aggregate_json TEXT NOT NULL, "
+            "FOREIGN KEY(plan_sha256) REFERENCES benchmark_plans(plan_sha256))"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS benchmark_aggregates_history_idx "
+            "ON benchmark_aggregates(experiment_id, created_at, aggregation_id)"
         )
 
     @staticmethod
@@ -640,8 +692,8 @@ class ApplicationResultStore:
             ).fetchall()
             return tuple(self._decode_benchmark_plan(connection, row) for row in rows)
 
-    @staticmethod
     def _trial_plan_variant(
+        self,
         connection: sqlite3.Connection,
         trial: BenchmarkTrial,
     ) -> tuple[BenchmarkExperimentPlan, object]:
@@ -654,7 +706,7 @@ class ApplicationResultStore:
         ).fetchone()
         if row is None:
             raise BenchmarkDefinitionIntegrityError("trial references a missing plan")
-        plan = ApplicationResultStore._decode_benchmark_plan(connection, row)
+        plan = self._decode_benchmark_plan(connection, row)
         if (
             trial.experiment_id != plan.experiment_id
             or trial.definition_reference != plan.definition_reference
@@ -676,6 +728,7 @@ class ApplicationResultStore:
             or trial.effective_model_identity != planned_variant.effective_model_identity
             or trial.input_selection is None
             or trial.input_selection.dataset_id != expected_dataset.dataset_id
+            or trial.input_selection.import_id != expected_dataset.import_id
         ):
             raise BenchmarkDefinitionIntegrityError("trial inputs or model identity differ from its plan")
         required_evaluation = any(item.specification.required for item in plan.metrics) or any(
@@ -726,6 +779,9 @@ class ApplicationResultStore:
                 or report.evaluation_id != trial.evaluation_run_id
                 or report.request.dataset_id != trial.dataset.dataset_id
                 or report.request.reconstruction_run_id != trial.reconstruction_run_id
+                or report.request.dataset_import_id != trial.dataset.import_id
+                or report.request.prediction.dataset_import_id != trial.dataset.import_id
+                or report.request.ground_truth.dataset_import_id != trial.dataset.import_id
             ):
                 raise BenchmarkDefinitionIntegrityError("evaluation report identity differs from trial")
             if trial.evaluation_report_sha256 is not None:
@@ -972,6 +1028,307 @@ class ApplicationResultStore:
             outcome_unknown_trial_ids=tuple(unknown_ids),
         )
 
+    def _validate_aggregate_references(
+        self,
+        connection: sqlite3.Connection,
+        result: BenchmarkAggregationResult,
+        *,
+        verify_input_snapshot: bool = False,
+    ) -> None:
+        if tuple(sorted(result.selected_trial_ids)) != result.selected_trial_ids:
+            raise BenchmarkAggregationIntegrityError("aggregate trial references are not deterministically ordered")
+        plan_row = connection.execute(
+            "SELECT plan_sha256, benchmark_id, benchmark_version, definition_sha256, "
+            "experiment_id, status, plan_json FROM benchmark_plans WHERE plan_sha256=?",
+            (result.plan_sha256,),
+        ).fetchone()
+        if plan_row is None:
+            raise BenchmarkAggregationIntegrityError("aggregate references a missing plan")
+        plan = self._decode_benchmark_plan(connection, plan_row)
+        if (
+            result.definition_reference != plan.definition_reference
+            or result.experiment_id != plan.experiment_id
+        ):
+            raise BenchmarkAggregationIntegrityError("aggregate identity differs from its exact plan")
+        request = BenchmarkAggregationRequest(
+            plan_sha256=result.plan_sha256,
+            scope=result.scope,
+            trial_ids=(
+                result.selected_trial_ids
+                if result.scope is BenchmarkAggregationScope.EXPLICIT_TRIALS
+                else ()
+            ),
+            configuration=result.configuration,
+        )
+        trials: dict[str, BenchmarkTrial] = {}
+        for trial_id in result.selected_trial_ids:
+            row = connection.execute(
+                "SELECT * FROM benchmark_trials WHERE trial_id=?",
+                (trial_id,),
+            ).fetchone()
+            if row is None:
+                raise BenchmarkAggregationIntegrityError("aggregate references a missing trial")
+            trial = self._decode_benchmark_trial(connection, row)
+            if trial.plan_sha256 != result.plan_sha256 or trial.experiment_id != result.experiment_id:
+                raise BenchmarkAggregationIntegrityError("aggregate trial belongs to a different plan")
+            trials[trial_id] = trial
+        if verify_input_snapshot:
+            reports_by_trial: dict[str, EvaluationReport | None] = {}
+            reconstructions_by_trial: dict[str, ReconstructionRunResult | None] = {}
+            for trial_id, trial in trials.items():
+                if trial.evaluation_run_id is not None:
+                    row = connection.execute(
+                        "SELECT report_json FROM evaluation_runs WHERE evaluation_id=?",
+                        (trial.evaluation_run_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise BenchmarkAggregationIntegrityError("aggregate trial references a missing evaluation report")
+                    try:
+                        reports_by_trial[trial_id] = EvaluationReport.model_validate_json(row["report_json"])
+                    except (ValidationError, ValueError, TypeError) as error:
+                        raise BenchmarkAggregationIntegrityError("aggregate trial evaluation report is malformed") from error
+                else:
+                    reports_by_trial[trial_id] = None
+                if trial.reconstruction_run_id is not None:
+                    row = connection.execute(
+                        "SELECT result_json FROM reconstruction_runs WHERE run_id=?",
+                        (trial.reconstruction_run_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise BenchmarkAggregationIntegrityError("aggregate trial references a missing reconstruction result")
+                    try:
+                        reconstructions_by_trial[trial_id] = ReconstructionRunResult.model_validate_json(row["result_json"])
+                    except (ValidationError, ValueError, TypeError) as error:
+                        raise BenchmarkAggregationIntegrityError("aggregate trial reconstruction result is malformed") from error
+                else:
+                    reconstructions_by_trial[trial_id] = None
+            inputs_sha256 = benchmark_aggregation_inputs_sha256(
+                result.plan_sha256,
+                tuple(trials.values()),
+                reports_by_trial,
+                reconstructions_by_trial,
+            )
+            if inputs_sha256 != result.inputs_sha256:
+                raise BenchmarkAggregationIntegrityError("aggregate input digest differs from its persisted trial/run/report snapshot")
+        if benchmark_aggregation_identity(
+            request,
+            result.selected_trial_ids,
+            result.aggregation_version,
+            result.inputs_sha256,
+        ) != result.aggregation_id:
+            raise BenchmarkAggregationIntegrityError("aggregate ID does not match its plan, scope, trials, and configuration")
+        if tuple(item.trial_id for item in result.trial_eligibility) != result.selected_trial_ids:
+            raise BenchmarkAggregationIntegrityError("aggregate eligibility omits or reorders selected trials")
+        trial_eligibility = {item.trial_id: item for item in result.trial_eligibility}
+        for trial_id, trial in trials.items():
+            recorded = trial_eligibility[trial_id]
+            variant = next((item for item in plan.variants if item.variant_id == trial.variant_id), None)
+            if (
+                (
+                    verify_input_snapshot
+                    and (
+                        recorded.trial_status is not trial.status
+                        or recorded.reconstruction_run_id != trial.reconstruction_run_id
+                        or recorded.evaluation_run_id != trial.evaluation_run_id
+                        or recorded.evaluation_report_sha256 != trial.evaluation_report_sha256
+                        or recorded.artifact_references != trial.artifact_references
+                        or recorded.diagnostics != trial.warnings + trial.failures
+                        or recorded.provenance != tuple(
+                            item for item in (
+                                trial.provenance,
+                                trial.execution_provenance,
+                                trial.evaluation_provenance,
+                            ) if item is not None
+                        )
+                    )
+                )
+                or
+                recorded.dataset != trial.dataset
+                or recorded.variant_id != trial.variant_id
+                or recorded.model_identity != trial.effective_model_identity
+                or variant is None
+                or recorded.adapter_id != variant.adapter.adapter_id
+                or recorded.adapter_version != variant.adapter.version
+            ):
+                raise BenchmarkAggregationIntegrityError("aggregate trial eligibility differs from its persisted trial")
+        if any(item.trial_id not in trials for item in result.metric_eligibility):
+            raise BenchmarkAggregationIntegrityError("metric eligibility references an unselected trial")
+        metric_keys = tuple((item.trial_id, item.metric_id) for item in result.metric_eligibility)
+        if len(set(metric_keys)) != len(metric_keys):
+            raise BenchmarkAggregationIntegrityError("aggregate contains duplicate per-metric eligibility records")
+        expected_metric_keys = {
+            (trial_id, metric.specification.metric_id)
+            for trial_id in result.selected_trial_ids
+            for metric in plan.metrics
+        }
+        if set(metric_keys) != expected_metric_keys:
+            raise BenchmarkAggregationIntegrityError("aggregate must classify every selected trial/metric pair")
+
+        planned_variants = {item.variant_id: item for item in plan.variants}
+        planned_metrics = {item.specification.metric_id: item for item in plan.metrics}
+        for group in result.metric_groups:
+            planned_metric = planned_metrics.get(group.metric_id)
+            if planned_metric is None or group.metric_version != planned_metric.specification.definition_version:
+                raise BenchmarkAggregationIntegrityError("aggregate group references an unplanned metric identity")
+            if group.configuration != planned_metric.effective_configuration:
+                raise BenchmarkAggregationIntegrityError("aggregate metric configuration differs from its plan")
+            for source in group.sources:
+                trial = trials.get(source.trial_id)
+                if trial is None:
+                    raise BenchmarkAggregationIntegrityError("aggregate source references an unselected trial")
+                variant = planned_variants.get(trial.variant_id)
+                if (
+                    source.evaluation_id != trial_eligibility[source.trial_id].evaluation_run_id
+                    or source.reconstruction_run_id != trial_eligibility[source.trial_id].reconstruction_run_id
+                    or source.dataset != trial.dataset
+                    or source.variant_id != trial.variant_id
+                    or source.model_identity != trial.effective_model_identity
+                    or source.evaluation_report_sha256 != trial_eligibility[source.trial_id].evaluation_report_sha256
+                    or source.artifact_references != trial_eligibility[source.trial_id].artifact_references
+                    or source.provenance != trial_eligibility[source.trial_id].provenance
+                    or variant is None
+                    or source.adapter_id != variant.adapter.adapter_id
+                    or source.adapter_version != variant.adapter.version
+                ):
+                    raise BenchmarkAggregationIntegrityError("aggregate metric source differs from its persisted trial")
+                eligibility = next(
+                    (
+                        item
+                        for item in result.metric_eligibility
+                        if item.trial_id == source.trial_id and item.metric_id == group.metric_id
+                    ),
+                    None,
+                )
+                if eligibility is None or eligibility.status is not MetricTrialEligibilityStatus.ELIGIBLE:
+                    raise BenchmarkAggregationIntegrityError("aggregate includes an ineligible metric source")
+                evaluation_row = connection.execute(
+                    "SELECT evaluation_id, dataset_id, report_json FROM evaluation_runs WHERE evaluation_id=?",
+                    (source.evaluation_id,),
+                ).fetchone()
+                if evaluation_row is None:
+                    raise BenchmarkAggregationIntegrityError("aggregate source references a missing evaluation report")
+                try:
+                    report = EvaluationReport.model_validate_json(evaluation_row["report_json"])
+                except (ValidationError, ValueError, TypeError) as error:
+                    raise BenchmarkAggregationIntegrityError("aggregate source evaluation report is malformed") from error
+                report_digest = sha256(canonical_benchmark_json(report).encode("utf-8")).hexdigest()
+                metric_result = next(
+                    (item for item in report.metric_report.results if item.metric_id == group.metric_id),
+                    None,
+                )
+                if (
+                    evaluation_row["dataset_id"] != source.dataset.dataset_id
+                    or report.evaluation_id != source.evaluation_id
+                    or report.request.reconstruction_run_id != source.reconstruction_run_id
+                    or report_digest != source.evaluation_report_sha256
+                    or metric_result is None
+                    or metric_result.status is not MetricStatus.SUCCESS
+                    or metric_result.metric_version != group.metric_version
+                ):
+                    raise BenchmarkAggregationIntegrityError("aggregate metric source differs from its persisted evaluation report")
+            basis = group.comparability_basis
+            if basis is not None and (
+                basis.metric_id != group.metric_id
+                or basis.metric_definition_version != group.metric_version
+                or basis.configuration != group.configuration
+            ):
+                raise BenchmarkAggregationIntegrityError("aggregate comparability basis differs from its metric group")
+
+    def record_benchmark_aggregate(self, result: BenchmarkAggregationResult) -> str:
+        if benchmark_aggregation_result_sha256(result) != result.result_sha256:
+            raise BenchmarkAggregationIntegrityError("aggregate result digest does not match its content")
+        serialized = canonical_benchmark_json(result)
+        payload_digest = sha256(serialized.encode("utf-8")).hexdigest()
+        with self._immediate_transaction() as connection:
+            self._validate_aggregate_references(
+                connection,
+                result,
+                verify_input_snapshot=True,
+            )
+            existing = connection.execute(
+                "SELECT * FROM benchmark_aggregates WHERE aggregation_id=?",
+                (result.aggregation_id,),
+            ).fetchone()
+            if existing is not None:
+                stored = self._decode_benchmark_aggregate(connection, existing)
+                if stored.result_sha256 == result.result_sha256:
+                    return stored.aggregation_id
+                raise BenchmarkAggregationConflictError(
+                    "aggregate identity already exists with different content"
+                )
+            try:
+                connection.execute(
+                    "INSERT INTO benchmark_aggregates "
+                    "(aggregation_id, plan_sha256, benchmark_id, benchmark_version, definition_sha256, "
+                    "experiment_id, schema_version, created_at, result_sha256, payload_sha256, aggregate_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        result.aggregation_id,
+                        result.plan_sha256,
+                        result.definition_reference.benchmark_id,
+                        result.definition_reference.version,
+                        result.definition_reference.definition_sha256,
+                        result.experiment_id,
+                        result.schema_version,
+                        result.created_at.isoformat(),
+                        result.result_sha256,
+                        payload_digest,
+                        serialized,
+                    ),
+                )
+            except sqlite3.IntegrityError as error:
+                raise BenchmarkAggregationConflictError("aggregate identity already exists") from error
+        return result.aggregation_id
+
+    def _decode_benchmark_aggregate(
+        self,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row,
+    ) -> BenchmarkAggregationResult:
+        serialized = row["aggregate_json"]
+        if sha256(serialized.encode("utf-8")).hexdigest() != row["payload_sha256"]:
+            raise BenchmarkAggregationIntegrityError("stored aggregate payload digest does not match")
+        try:
+            result = BenchmarkAggregationResult.model_validate_json(serialized)
+        except (ValidationError, ValueError, TypeError) as error:
+            raise BenchmarkAggregationIntegrityError("stored aggregate payload is malformed") from error
+        if canonical_benchmark_json(result) != serialized:
+            raise BenchmarkAggregationIntegrityError("stored aggregate payload is not canonical")
+        if (
+            result.aggregation_id != row["aggregation_id"]
+            or result.plan_sha256 != row["plan_sha256"]
+            or result.definition_reference.benchmark_id != row["benchmark_id"]
+            or result.definition_reference.version != row["benchmark_version"]
+            or result.definition_reference.definition_sha256 != row["definition_sha256"]
+            or result.experiment_id != row["experiment_id"]
+            or result.schema_version != row["schema_version"]
+            or result.created_at.isoformat() != row["created_at"]
+            or result.result_sha256 != row["result_sha256"]
+        ):
+            raise BenchmarkAggregationIntegrityError("aggregate index columns disagree with its payload")
+        self._validate_aggregate_references(connection, result)
+        return result
+
+    def get_benchmark_aggregate(self, aggregation_id: str) -> BenchmarkAggregationResult | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM benchmark_aggregates WHERE aggregation_id=?",
+                (aggregation_id,),
+            ).fetchone()
+            return None if row is None else self._decode_benchmark_aggregate(connection, row)
+
+    def list_benchmark_aggregates_for_experiment(
+        self,
+        experiment_id: str,
+    ) -> tuple[BenchmarkAggregationResult, ...]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM benchmark_aggregates WHERE experiment_id=? "
+                "ORDER BY created_at, aggregation_id",
+                (experiment_id,),
+            ).fetchall()
+            return tuple(self._decode_benchmark_aggregate(connection, row) for row in rows)
+
     def record_evaluation(self, report: EvaluationReport) -> str:
         with self._transaction() as connection:
             try:
@@ -1012,6 +1369,41 @@ class ApplicationResultStore:
             "status": row["status"],
             "report": self._decode_evaluation_report(row["report_json"]),
         }
+
+    def get_evaluation_report(self, evaluation_id: str) -> EvaluationReport | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT evaluation_id, dataset_id, report_json FROM evaluation_runs WHERE evaluation_id=?",
+                (evaluation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            report = EvaluationReport.model_validate_json(row["report_json"])
+        except (ValidationError, ValueError, TypeError) as error:
+            raise ApplicationStateError("stored evaluation report is malformed") from error
+        if (
+            report.evaluation_id != row["evaluation_id"]
+            or report.request.dataset_id != row["dataset_id"]
+        ):
+            raise ApplicationStateError("evaluation report identity differs from its stored index")
+        return report
+
+    def get_reconstruction_result(self, run_id: str) -> ReconstructionRunResult | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT run_id, dataset_id, result_json FROM reconstruction_runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            result = ReconstructionRunResult.model_validate_json(row["result_json"])
+        except (ValidationError, ValueError, TypeError) as error:
+            raise ApplicationStateError("stored reconstruction result is malformed") from error
+        if result.dataset_id != row["dataset_id"]:
+            raise ApplicationStateError("reconstruction result identity differs from its stored index")
+        return result
 
     def list_evaluations_for_dataset(self, dataset_id: str) -> list[dict[str, object]]:
         with self._connection() as connection:

@@ -5,6 +5,84 @@ describes local verification, not CI or deployment results.
 Entries are chronological snapshots; later entries supersede earlier status
 and dependency notes where the project changed.
 
+## 2026-12-07 — Phase 3.9A platform architecture and scientific-integrity audit
+
+Scope: read-only audit of dataset/import identity, payload storage, temporal and
+quality paths, reconstruction/evaluation/benchmark services, SQLite schemas,
+API/frontend reachability, C++ responsibilities, optional imports, Saru
+compatibility notes, and performance evidence. Findings and proposed phases are
+recorded in `docs/PLATFORM_ARCHITECTURE_AUDIT.md`. No runtime source, schemas,
+dependencies, datasets, or model weights were changed for this audit.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Full Python suite | `poetry run python -m pytest -q` | Passed: **298 passed**, 1 existing Starlette/httpx deprecation warning. |
+| Historical SQLite migrations | `poetry run python -m pytest -q tests/test_evaluation_core.py tests/test_benchmark_registry.py tests/test_benchmark_planning.py -k 'migration or schema_v'` | Passed: **11 passed** across supported application-state schemas 1–6, including schema 6-to-7 aggregate-table migration. |
+| Poetry lock consistency | `poetry check --lock` | Passed (`All set!`). |
+| Python compilation | `poetry run python -m compileall -q src/drone3d tests` | Passed (exit 0). |
+| Optional-import boundary | `poetry run python -c "import sys; import drone3d.benchmarking; import drone3d.contracts.benchmark_aggregation; assert not {'numpy', 'cv2', 'torch'} & sys.modules.keys()"` | Passed; NumPy, OpenCV, and PyTorch remain unloaded. |
+| C++ configure/build/CTest | `cmake -S cpp -B /tmp/drone3d-phase39a-cpp-build -DCMAKE_BUILD_TYPE=Debug && cmake --build /tmp/drone3d-phase39a-cpp-build --parallel 2 && ctest --test-dir /tmp/drone3d-phase39a-cpp-build --output-on-failure` | Passed: build successful, **1/1** smoke test. |
+| Frontend production build | `npm --prefix frontend run build` | Not run successfully: `tsc` was not installed (`frontend/node_modules` absent). Dependencies were not installed under audit scope restrictions. |
+| Diff whitespace | `git diff --check` | Passed (exit 0). |
+
+The separate Saru checkout was not present at `/workspaces/saru`; its current
+source and tests could not be inspected or rerun. The compatibility matrix uses
+only conventions already recorded in DRONE LAB documentation. No Saru
+integration or implementation claims are made.
+
+## 2026-12-07 — Phase 3.8D benchmark aggregation and scientific comparison
+
+Scope: typed aggregation contracts, trial/metric eligibility, Phase 3.8A
+comparability extension, deterministic descriptive statistics, acceptance
+outcomes, additive schema-7 persistence, and immutable input-snapshot identity.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Focused benchmark/reconstruction/evaluation tests | `poetry run python -m pytest -q tests/test_benchmark_contracts.py tests/test_benchmark_planning.py tests/test_benchmark_registry.py tests/test_reconstruction.py tests/test_evaluation_core.py` | Passed: **155 passed**. |
+| Full Python suite | `poetry run python -m pytest -q` | Passed: **298 passed**, 1 existing Starlette/httpx deprecation warning. |
+| Historical SQLite migrations | `poetry run python -m pytest -q tests/test_evaluation_core.py tests/test_benchmark_registry.py tests/test_benchmark_planning.py -k 'migration or schema_v'` | Passed: **11 passed**. Covers application state schemas 1–4, benchmark registry schemas 4/5, and schema 6-to-7 with trial JSON preserved. |
+| Lock consistency | `poetry check --lock` | Passed (`All set!`). |
+| Python compilation | `poetry run python -m compileall -q src/drone3d tests` | Passed (exit 0). |
+| Optional-import boundary | `poetry run python -c "import sys; import drone3d.benchmarking; import drone3d.contracts.benchmark_aggregation; assert not {'numpy', 'cv2', 'torch'} & sys.modules.keys()"` | Passed; benchmark aggregation imports no NumPy, OpenCV, or PyTorch. |
+| Diff whitespace | `git diff --check` | Passed (exit 0). |
+
+Synthetic regressions cover multi-trial and single-trial statistics, empty
+groups, Type-7 quantiles, population standard deviation (`ddof=0`), large finite
+values, missing/invalid/partial/unsupported/non-finite metrics, failed/invalid/
+cancelled/unsupported/outcome-unknown trials, reconstruction-only trials,
+metric-specific eligibility, model subgroups, dataset/configuration/unit/frame
+comparability, acceptance pass/fail/indeterminate cases, persistence,
+duplicate conflicts, tampering, and changing trial snapshots. No datasets,
+checkpoints, model weights, or new dependencies were downloaded or added.
+
+## 2026-12-07 — Phase 3.8C benchmark trial execution and result capture
+
+Scope: public trial execution interfaces, deterministic materialization,
+SQLite trial persistence/recovery, shared reconstruction/evaluation orchestration,
+and provenance capture. The existing schema-5-to-6 migration adds the trial
+table transactionally without rewriting historical records.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Focused benchmark/reconstruction/evaluation tests | `poetry run python -m pytest -q tests/test_benchmark_contracts.py tests/test_benchmark_planning.py tests/test_benchmark_registry.py tests/test_reconstruction.py tests/test_evaluation_core.py` | Passed: **128 passed**. |
+| Full Python suite | `poetry run python -m pytest -q` | Passed: **271 passed**, 1 existing Starlette/httpx deprecation warning. |
+| Benchmark SQLite persistence/migrations | `poetry run python -m pytest -q tests/test_benchmark_registry.py` | Passed: **6 passed**, including legacy schema 4-to-6 preservation and schema 5-to-6 additive migration/retrieval. |
+| Lock consistency | `poetry check --lock` | Passed (`All set!`). |
+| Python compilation | `poetry run python -m compileall -q src/drone3d tests` | Passed (exit 0). |
+| Optional-import boundary | `poetry run python -c "import sys; import drone3d.benchmarking; assert not {'numpy', 'cv2', 'torch'} & sys.modules.keys()"` | Passed; importing benchmark planning/execution does not import NumPy, OpenCV, or PyTorch. |
+| Diff whitespace | `git diff --check` | Passed (exit 0). |
+
+The focused regressions cover exported lifecycle transitions, deterministic
+trial/attempt identity, exact source and dataset references, duplicate
+materialization rejection, PENDING versus RUNNING interruption recovery,
+terminal immutability, reconstruction-only success, provenance availability,
+reconstruction failure with its run reference retained, successful evaluation
+report capture/configuration forwarding, and required evaluation failure
+preventing a successful trial. No datasets, checkpoints, or model weights were
+downloaded. The pre-existing optional `media` and `sfm`
+extras were installed from the lockfile only to collect and run the complete
+test suite; no dependency or lockfile changes were made.
+
 ## 2026-12-02 — Offline application and roadmap integration
 
 Scope: Pillow-backed media pipeline, dataset API and ZIP import, persisted

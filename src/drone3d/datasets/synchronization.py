@@ -47,6 +47,11 @@ class SynchronizedGroup:
                 self.image.timeline_timestamp
             ) != ClockTimeline.from_timestamp(self.imu.timeline_timestamp):
                 raise ValueError("matched observations must use the same timeline")
+            if (
+                self.image.observation.dataset_id != self.imu.observation.dataset_id
+                or self.image.observation.import_id != self.imu.observation.import_id
+            ):
+                raise ValueError("matched observations must belong to the same dataset import")
             expected_distance = abs(
                 self.image.timeline_timestamp.value_ns
                 - self.imu.timeline_timestamp.value_ns
@@ -154,10 +159,16 @@ def iter_synchronized_groups(
     last_image_time: int | None = None
     last_imu_time: int | None = None
     timeline: ClockTimeline | None = None
+    revision: tuple[str, str | None] | None = None
 
     def check_timeline(item: TimedObservation, expected: ObservationKind, last: int | None) -> int:
-        nonlocal timeline
+        nonlocal timeline, revision
         _validate_timed_item(item, expected)
+        current_revision = (item.observation.dataset_id, item.observation.import_id)
+        if revision is None:
+            revision = current_revision
+        elif revision != current_revision:
+            raise InvalidReaderQueryError("synchronization inputs cannot cross dataset import revisions")
         item_timeline = ClockTimeline.from_timestamp(item.timeline_timestamp)
         if timeline is None:
             timeline = item_timeline

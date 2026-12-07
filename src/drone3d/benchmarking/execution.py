@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from hashlib import sha256
+import json
 from typing import Callable, Mapping, Protocol, Sequence
 
 from drone3d.contracts import (
@@ -28,6 +29,7 @@ from drone3d.contracts import (
     ProvenanceAvailability,
     ReconstructionImageSource,
     ReconstructionInputSelection,
+    canonical_benchmark_json,
 )
 from drone3d.contracts.calibration import CameraCalibration
 from drone3d.contracts.image import ImageFrameMetadata
@@ -335,7 +337,12 @@ class BenchmarkTrialMaterializer:
         reader_factory = getattr(self.dataset_resolver, "reader_for", None)
         if reader_factory is None:
             raise BenchmarkExecutionError("dataset_reader_unavailable", "Dataset resolver cannot validate source observations.")
-        reader = reader_factory(selection.dataset_id)
+        if selection.import_id != planned_variant.resolved_dataset.import_id:
+            raise BenchmarkExecutionError(
+                "selection_import_mismatch",
+                "Input selection must pin the exact import revision from the plan.",
+            )
+        reader = reader_factory(selection.dataset_id, selection.import_id)
         observations = []
         sources = []
         for observation_id in selection.image_observation_ids:
@@ -356,6 +363,7 @@ class BenchmarkTrialMaterializer:
             observations.append(observation)
             sources.append(ReconstructionImageSource(
                 dataset_id=observation.dataset_id,
+                import_id=observation.import_id,
                 observation_kind="image_frame",
                 observation_id=observation.observation_id,
                 source_path=observation.payload.source_path,
@@ -470,7 +478,7 @@ class CatalogReconstructionExecutionFactory:
         from drone3d.datasets.reconstruction import ReconstructionExecutionService
 
         return ReconstructionExecutionService(
-            reader_factory(trial.dataset.dataset_id),
+            reader_factory(trial.dataset.dataset_id, trial.dataset.import_id),
             self.state_store,
             decoder=self.decoder,
             algorithm=adapter,
@@ -699,7 +707,7 @@ class BenchmarkTrialExecutionService:
                         message=request_error or "Optional evaluation inputs are unavailable; reconstruction-only result retained.",
                         severity=BenchmarkDiagnosticSeverity.WARNING,
                     ),),
-                )
+                })
                 self.state_store.update_benchmark_trial(
                     trial_id,
                     trial,
@@ -709,6 +717,9 @@ class BenchmarkTrialExecutionService:
                 if (
                     request.dataset_id != trial.dataset.dataset_id
                     or request.reconstruction_run_id != reconstruction_run_id
+                    or request.dataset_import_id != trial.dataset.import_id
+                    or request.prediction.dataset_import_id != trial.dataset.import_id
+                    or request.ground_truth.dataset_import_id != trial.dataset.import_id
                 ):
                     return self._finish_failure(
                         trial,
@@ -938,117 +949,3 @@ class BenchmarkTrialExecutionService:
             expected_status=trial.status,
         )
         return updated
-                report = self.evaluation_service.execute(
-                    request,
-                    metric_ids=tuple(item.specification.metric_id for item in plan.metrics),
-                    metric_configuration=metric_config,
-                )
-                evaluation_run_id = self.state_store.record_evaluation(report)
-            except Exception as error:
-                return self._finish_failure(
-                    trial,
-                    BenchmarkTrialStatus.FAILED,
-                    BenchmarkDiagnostic(
-                        code="evaluation_execution_or_persistence_failed",
-                        message=str(error),
-                        severity=BenchmarkDiagnosticSeverity.ERROR,
-                    ),
-                )
-            report_digest = sha256(canonical_benchmark_json(report).encode("utf-8")).hexdigest()
-            trial = trial.model_copy(update={
-                "evaluation_run_id": evaluation_run_id,
-                "evaluation_report_sha256": report_digest,
-            })
-            self.state_store.update_benchmark_trial(trial_id, trial)
-            outcome = self._evaluation_outcome(plan, report)
-            if outcome is not BenchmarkTrialStatus.SUCCEEDED:
-                diagnostic = BenchmarkDiagnostic(
-                    code="required_evaluation_not_succeeded",
-                    message=f"Evaluation finished with status {report.status.value}.",
-                    severity=BenchmarkDiagnosticSeverity.ERROR,
-                )
-                return self._finish_failure(trial, outcome, diagnostic)
-
-        provenance = self._execution_provenance(trial, reconstruction_result)
-        completed = trial.model_copy(update={
-            "status": BenchmarkTrialStatus.SUCCEEDED,
-            "completed_at": datetime.now(timezone.utc),
-            "execution_provenance": provenance,
-        })
-        self.state_store.update_benchmark_trial(trial_id, completed)
-        return completed
-
-    @staticmethod
-    def _metric_configuration(configuration) -> dict[str, object]:
-        result = {parameter.name: parameter.value for parameter in configuration.parameters}
-        if configuration.alignment_mode is not None:
-            result["alignment"] = configuration.alignment_mode.value
-        if configuration.frame_interval is not None:
-            result["frame_interval"] = configuration.frame_interval.value
-        return result
-
-    @staticmethod
-    def _evaluation_outcome(plan, report: EvaluationReport) -> BenchmarkTrialStatus:
-        if report.status is EvaluationReportStatus.FAILED:
-            return BenchmarkTrialStatus.FAILED
-        if report.status is EvaluationReportStatus.INVALID:
-            return BenchmarkTrialStatus.INVALID
-        required_ids = {item.specification.metric_id for item in plan.metrics if item.specification.required}
-        if any(
-            result.metric_id in required_ids and result.status is not MetricStatus.SUCCESS
-            for result in report.metric_report.results
-        ) or required_ids - {result.metric_id for result in report.metric_report.results}:
-            if any(result.status is MetricStatus.FAILED for result in report.metric_report.results):
-                return BenchmarkTrialStatus.FAILED
-            return BenchmarkTrialStatus.PARTIAL if report.status is EvaluationReportStatus.PARTIAL else BenchmarkTrialStatus.INVALID
-        if report.status is EvaluationReportStatus.PARTIAL:
-            return BenchmarkTrialStatus.PARTIAL
-        return BenchmarkTrialStatus.SUCCEEDED
-
-    @staticmethod
-    def _execution_provenance(trial, reconstruction_result) -> BenchmarkProvenance:
-        facts = {fact.field: fact for fact in (trial.provenance.facts if trial.provenance else ())}
-        environment = (
-            reconstruction_result.metadata.execution_environment
-            if reconstruction_result.metadata is not None
-            else None
-        )
-        runtime_values = {
-            BenchmarkProvenanceField.RUNTIME_NAME: environment.runtime_name if environment else None,
-            BenchmarkProvenanceField.RUNTIME_VERSION: environment.runtime_version if environment else None,
-            BenchmarkProvenanceField.BACKEND: environment.backend if environment else None,
-        }
-        for field, value in runtime_values.items():
-            facts[field] = BenchmarkProvenanceFact(
-                field=field,
-                availability=ProvenanceAvailability.AVAILABLE if value is not None else ProvenanceAvailability.NOT_CAPTURED,
-                value=value,
-                reason=None if value is not None else "Reconstruction metadata did not capture this field.",
-            )
-        if environment is not None:
-            facts[BenchmarkProvenanceField.DEPENDENCY_VERSIONS] = BenchmarkProvenanceFact(
-                field=BenchmarkProvenanceField.DEPENDENCY_VERSIONS,
-                availability=(
-                    ProvenanceAvailability.AVAILABLE
-                    if environment.dependency_versions
-                    else ProvenanceAvailability.NOT_CAPTURED
-                ),
-                value=json.dumps(environment.dependency_versions, sort_keys=True, separators=(",", ":"))
-                if environment.dependency_versions else None,
-                reason=None if environment.dependency_versions else "Reconstruction metadata did not capture dependency versions.",
-            )
-        return BenchmarkProvenance(facts=tuple(facts[field] for field in sorted(facts, key=lambda item: item.value)))
-
-    def _finish_failure(
-        self,
-        trial: BenchmarkTrial,
-        status: BenchmarkTrialStatus,
-        diagnostic: BenchmarkDiagnostic,
-    ) -> BenchmarkTrial:
-        failed = trial.model_copy(update={
-            "status": status,
-            "completed_at": datetime.now(timezone.utc),
-            "failures": trial.failures + (diagnostic,),
-        })
-        self.state_store.update_benchmark_trial(trial.trial_id, failed)
-        return failed

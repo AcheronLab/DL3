@@ -36,6 +36,7 @@ from drone3d.contracts import (
     DatasetSelectionMode,
     MaximumFailedTrialsCriterion,
     MaximumInvalidTrialsCriterion,
+    MinimumSuccessfulTrialsCriterion,
     MinimumFrameCoverageCriterion,
     ProvenanceAvailability,
     RequiredCalibrationCriterion,
@@ -96,12 +97,13 @@ class CatalogDatasetResolver:
     def __init__(self, store: object):
         self._store = store
 
-    def reader_for(self, dataset_id: str):
+    def reader_for(self, dataset_id: str, import_id: str | None = None):
         from drone3d.datasets.reader import DatasetReader
 
-        return DatasetReader(self._store, dataset_id)
+        return DatasetReader(self._store, dataset_id, import_id=import_id)
 
     def resolve_dataset(self, reference: object) -> BenchmarkDatasetSnapshot:
+        from drone3d.datasets.catalog import DatasetImportRevisionError
         from drone3d.datasets.models import DatasetStatus, ObservationKind
         from drone3d.datasets.reader import DatasetReader, DatasetReadError
 
@@ -143,11 +145,11 @@ class CatalogDatasetResolver:
                     "Deleted datasets cannot be planned.",
                 )
 
-            reader = DatasetReader(self._store, dataset_id)
+            reader = DatasetReader(self._store, dataset_id, import_id=imported.import_id)
             observations = tuple(reader.iter_observations())
         except DatasetPlanningResolutionError:
             raise
-        except (DatasetReadError, LookupError, ValueError) as error:
+        except (DatasetImportRevisionError, DatasetReadError, LookupError, ValueError) as error:
             raise DatasetPlanningResolutionError("dataset_unavailable", str(error)) from error
 
         image_format_counts: Counter[str] = Counter()
@@ -791,6 +793,7 @@ class BenchmarkExperimentPlanner:
                 criterion,
                 (
                     MinimumFrameCoverageCriterion,
+                    MinimumSuccessfulTrialsCriterion,
                     MaximumFailedTrialsCriterion,
                     MaximumInvalidTrialsCriterion,
                 ),

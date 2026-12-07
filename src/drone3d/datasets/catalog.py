@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 from typing import Iterator, Protocol
 from uuid import uuid4
+import hashlib
 
 from .models import (
     CATALOG_SCHEMA_VERSION,
@@ -46,6 +47,22 @@ class DatasetSchemaError(DatasetError):
 
 class DatasetStorageError(DatasetError):
     """A transactional SQLite operation failed."""
+
+
+class DatasetImportRevisionError(DatasetError):
+    """An exact import revision is missing or cannot be proven consistent."""
+
+
+class DatasetImportNotFoundError(DatasetImportRevisionError):
+    """The requested dataset import identity is not registered."""
+
+
+class DatasetImportMembershipUnavailableError(DatasetImportRevisionError):
+    """Historical observations have no provable import membership."""
+
+
+class DatasetImportIntegrityError(DatasetImportRevisionError):
+    """Import membership or content fingerprint is inconsistent."""
 
 
 class ObservationStore(Protocol):
@@ -158,6 +175,12 @@ class DatasetStore:
                     connection.execute(statement)
                 connection.execute(f"PRAGMA user_version = {CATALOG_SCHEMA_VERSION}")
                 connection.commit()
+            elif version == 1:
+                connection.execute("BEGIN EXCLUSIVE")
+                self._create_import_membership_table(connection)
+                connection.execute(f"PRAGMA user_version = {CATALOG_SCHEMA_VERSION}")
+                connection.commit()
+                self._validate_schema(connection)
             elif version != CATALOG_SCHEMA_VERSION:
                 raise DatasetSchemaError(
                     f"no migration is available from catalog schema {version}"
@@ -194,6 +217,9 @@ class DatasetStore:
             "imports": {
                 "dataset_id", "import_id", "format_version", "observation_count",
                 "payload_count", "source_json", "created_at",
+            },
+            "import_observations": {
+                "dataset_id", "import_id", "kind", "observation_id",
             },
         }
         if not set(required_columns).issubset(existing):
@@ -473,6 +499,113 @@ class DatasetStore:
             None,
         )
 
+    def validate_import_revision(
+        self,
+        dataset_id: str,
+        import_id: str,
+        *,
+        verify_payloads: bool = False,
+    ) -> DatasetImportMetadata:
+        """Verify exact membership and recompute the immutable import fingerprint."""
+        with self._reader() as connection:
+            import_row = connection.execute(
+                "SELECT dataset_id, import_id, format_version, observation_count, "
+                "payload_count, source_json, created_at FROM imports "
+                "WHERE dataset_id=? AND import_id=?",
+                (dataset_id, import_id),
+            ).fetchone()
+            if import_row is None:
+                raise DatasetImportNotFoundError(
+                    f"dataset import revision was not found: {dataset_id}:{import_id}"
+                )
+            rows = connection.execute(
+                "SELECT o.kind, o.observation_id, o.record_json, o.payload_sha256, o.source_path "
+                "FROM import_observations AS m JOIN observations AS o "
+                "ON o.dataset_id=m.dataset_id AND o.kind=m.kind "
+                "AND o.observation_id=m.observation_id "
+                "WHERE m.dataset_id=? AND m.import_id=? ORDER BY o.kind, o.observation_id",
+                (dataset_id, import_id),
+            ).fetchall()
+        if not rows:
+            raise DatasetImportMembershipUnavailableError(
+                f"dataset import revision has no provable observation membership: {dataset_id}:{import_id}"
+            )
+        if len(rows) != import_row["observation_count"]:
+            raise DatasetImportIntegrityError(
+                f"dataset import membership count differs from its manifest: {dataset_id}:{import_id}"
+            )
+        material = {
+            "format": "drone3d.dataset",
+            "format_version": import_row["format_version"],
+            "source": json.loads(import_row["source_json"]) if import_row["source_json"] else None,
+            "observations": [
+                {
+                    "kind": row["kind"],
+                    "observation_id": row["observation_id"],
+                    "record": json.loads(row["record_json"]),
+                    "source_path": row["source_path"],
+                    "payload_sha256": row["payload_sha256"],
+                }
+                for row in rows
+            ],
+        }
+        serialized = json.dumps(
+            material,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        if hashlib.sha256(serialized.encode("utf-8")).hexdigest() != import_id:
+            raise DatasetImportIntegrityError(
+                f"dataset import fingerprint differs from its persisted membership: {dataset_id}:{import_id}"
+            )
+        if verify_payloads:
+            for row in rows:
+                if row["payload_sha256"] is None:
+                    continue
+                payload = self.get_payload_metadata(dataset_id, row["payload_sha256"])
+                if payload is None or not self.payload_store.verify(
+                    dataset_id,
+                    payload["storage_path"],
+                    row["payload_sha256"],
+                    payload["size_bytes"],
+                ):
+                    raise DatasetImportIntegrityError(
+                        f"dataset import payload is missing or corrupt: {row['payload_sha256']}"
+                    )
+        return DatasetImportMetadata(
+            dataset_id=dataset_id,
+            import_id=import_id,
+            format_version=import_row["format_version"],
+            observation_count=import_row["observation_count"],
+            payload_count=import_row["payload_count"],
+            created_at=datetime.fromisoformat(import_row["created_at"]),
+        )
+
+    def get_payload_metadata(self, dataset_id: str, sha256: str) -> sqlite3.Row | None:
+        with self._reader() as connection:
+            return connection.execute(
+                "SELECT storage_path, size_bytes FROM payloads WHERE dataset_id=? AND sha256=?",
+                (dataset_id, sha256),
+            ).fetchone()
+
+    @staticmethod
+    def _create_import_membership_table(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS import_observations ("
+            "dataset_id TEXT NOT NULL, import_id TEXT NOT NULL, kind TEXT NOT NULL, "
+            "observation_id TEXT NOT NULL, "
+            "PRIMARY KEY(dataset_id, import_id, kind, observation_id), "
+            "FOREIGN KEY(dataset_id, import_id) REFERENCES imports(dataset_id, import_id), "
+            "FOREIGN KEY(dataset_id, kind, observation_id) "
+            "REFERENCES observations(dataset_id, kind, observation_id) ON UPDATE CASCADE)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS import_observations_by_observation_idx "
+            "ON import_observations(dataset_id, kind, observation_id, import_id)"
+        )
+
     def get_catalog_statistics(self) -> CatalogStatistics:
         with self._reader() as connection:
             dataset_counts = {
@@ -658,5 +791,14 @@ _SCHEMA_STATEMENTS = (
     "created_at TEXT NOT NULL, "
     "PRIMARY KEY(dataset_id, import_id), "
     "FOREIGN KEY(dataset_id) REFERENCES datasets(dataset_id))",
+    "CREATE TABLE import_observations ("
+    "dataset_id TEXT NOT NULL, import_id TEXT NOT NULL, kind TEXT NOT NULL, "
+    "observation_id TEXT NOT NULL, "
+    "PRIMARY KEY(dataset_id, import_id, kind, observation_id), "
+    "FOREIGN KEY(dataset_id, import_id) REFERENCES imports(dataset_id, import_id), "
+    "FOREIGN KEY(dataset_id, kind, observation_id) "
+    "REFERENCES observations(dataset_id, kind, observation_id) ON UPDATE CASCADE)",
     "CREATE INDEX observations_by_dataset_kind ON observations(dataset_id, kind)",
+    "CREATE INDEX import_observations_by_observation_idx "
+    "ON import_observations(dataset_id, kind, observation_id, import_id)",
 )

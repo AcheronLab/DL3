@@ -1,6 +1,6 @@
 # DRONE LAB 3.0 — Evaluation and Benchmark Architecture
 
-Status: dependency-free evaluation orchestration, evaluation persistence, Phase 3.8A benchmark contracts, and Phase 3.8B definition registry/experiment planning are implemented. Trial execution, statistical aggregation, and benchmark APIs remain deferred.
+Status: dependency-free evaluation orchestration, Phase 3.8A benchmark contracts, Phase 3.8B definition registry/planning, Phase 3.8C trial execution/persistence, and Phase 3.8D aggregation/comparability are implemented. Benchmark APIs and frontend workflows remain deferred.
 
 ## 1. Current implementation inventory
 
@@ -35,12 +35,12 @@ Status: dependency-free evaluation orchestration, evaluation persistence, Phase 
 
 - General ground-truth discovery and dataset-wide association; the evaluation request currently accepts explicit frame IDs and references.
 - Evaluation API or frontend workflow.
-- Benchmark trial execution, run-level benchmark persistence, and API.
-- Statistical aggregation, repeat analysis, and exportable benchmark reports.
+- Benchmark API and frontend workflows.
+- Statistical significance, confidence intervals, repeat-design analysis, and exportable benchmark reports.
 - Point-cloud Chamfer, Hausdorff, completeness, precision/recall, or coverage metrics.
 - Dense depth per-frame result contracts beyond basic array statistics.
 - Runtime/resource and repeat aggregation contracts.
-- Multi-algorithm benchmark aggregation and exportable reports.
+- Forced cross-group ranking and exportable benchmark reports.
 
 A reconstruction run or quality report is not an evaluation result.
 
@@ -122,9 +122,9 @@ The current correspondence policy is stable frame-ID matching. Timestamp and pos
 
 Provenance facts explicitly state whether a value is available, unavailable, or not captured. Unavailable/not-captured facts require a reason and carry no fabricated value. Runtime, software, backend, dataset schema/import, model/checkpoint, and dependency facts can be recorded when known; stable dataset, adapter, model, and run identities remain typed references.
 
-Experiment lifecycle states are planned, running, completed, partial, failed, and cancelled. Trials additionally distinguish skipped work. Contracts describe state only; transition validation, scheduling, retries, concurrency, and cancellation mechanics belong to future orchestration. Failures remain structured diagnostics and do not erase other trial or metric outcomes.
+Experiment lifecycle states are planned, running, completed, partial, failed, and cancelled. Trial transitions are validated: materialized PENDING trials may start once, RUNNING trials end in an explicit terminal state, and terminal records cannot be changed. There is no automatic retry; any future retry must use a distinct trial/attempt identity. Failures remain structured diagnostics and do not erase successful earlier-stage references.
 
-At the end of Phase 3.8A, contracts and pairwise comparability assessment were implemented without execution, statistical aggregation, registry persistence, API routes, frontend, capability registry, or report exporter. Phase 3.8B now supplies durable definition/plan registry records and digest verification. Trial execution, aggregation, API/frontend, capability plugin discovery, cross-dataset normalization, acceptance-outcome calculation, and policies for comparing partial results remain deferred.
+At the end of Phase 3.8A, contracts and pairwise comparability assessment were implemented without execution or persistence. Phase 3.8B supplies durable definition/plan registry records and digest verification. Phase 3.8C adds persisted trial execution and shared reconstruction/evaluation orchestration. Phase 3.8D adds persisted descriptive aggregation and acceptance outcomes. Benchmark API/frontend, capability plugin discovery, cross-dataset normalization, statistical significance, and policies for combining incomparable groups remain deferred.
 
 ## Phase 3.8B registry and experiment planning
 
@@ -167,6 +167,110 @@ The built-in catalog resolver covers current dataset imports and observations;
 custom stores must implement the injected resolution protocol. Runtime plugin
 discovery, output-level support beyond declared metric metadata, execution-time
 input selection, and statistical aggregation remain deferred.
+
+## Phase 3.8C trial materialization and execution
+
+`ApplicationResultStore` advances schema 5 to 6 in an additive transaction by
+creating `benchmark_trials`; historical reconstruction, evaluation, definition,
+and plan rows are not rewritten. New trial records are tied to the exact stored
+plan digest, definition ID/version/digest, experiment, variant, exact dataset
+import revision, adapter snapshot, model identity, explicit two-frame selection,
+and source payload digests. The trial reference and first attempt ID are stable
+for a plan digest and variant. A uniqueness constraint and transaction prevent
+duplicate materialization; retry is not implicit or supported by reusing that
+identity.
+
+`BenchmarkTrialMaterializer` accepts only persisted valid plans, resolves the
+exact definition, replans against current dataset/adapter/metric catalogs, and
+rejects identity or digest drift. `BenchmarkTrialExecutionService` revalidates
+the plan before starting, then delegates reconstruction to the existing
+`ReconstructionExecutionService`. When required prediction and ground-truth
+inputs can be explicitly resolved, it delegates evaluation to
+`EvaluationOrchestrationService`; it does not duplicate algorithms or metric
+math. A trial requiring evaluation cannot succeed if evaluation is unavailable,
+invalid, unsupported, or failed. When evaluation is not required, a
+reconstruction-only success is explicit in the plan-derived intent and trial
+diagnostics. Unavailable capability is reported as invalid/unsupported rather
+than silently selecting another adapter or metric.
+
+Trial JSON is canonicalized and validated on retrieval, including plan,
+definition, variant, source selection, referenced run identities, evaluation
+report digest, and artifact identities. Lifecycle updates use an immediate
+SQLite transaction with expected-state checks; terminal records are immutable.
+PENDING trials are reported as recoverable. A RUNNING trial found during
+recovery becomes `outcome_unknown` with an interruption diagnostic and is never
+rerun automatically. A crash may occur after reconstruction/evaluation has
+completed but before the trial records its result, so the system does not claim
+exactly-once execution or crash atomicity. A persistence exception can likewise
+leave an outcome requiring manual audit; successful stage records and artifacts
+are retained and are not deleted by benchmark cleanup.
+
+Provenance records preserve available dataset/import, model/checkpoint, runtime,
+backend, dependency, evaluation, run, and artifact identities. Missing runtime
+or backend values remain explicitly not captured; the executor does not infer
+them from a host or adapter name. Evaluation results retain their original
+report and digest, while trial failures keep references to any earlier
+successful stage. Benchmark statistic calculation, acceptance-criteria
+aggregation, benchmark APIs, and frontend work remain outside Phase 3.8C.
+
+## Phase 3.8D aggregation and scientific comparison
+
+`BenchmarkAggregationService` consumes only persisted plans, trials,
+reconstruction results, and evaluation reports. It does not execute
+reconstruction, evaluation, or metrics. Every selected trial is retained with
+its lifecycle classification, run/dataset/model/adapter/artifact references,
+diagnostics, and per-metric eligibility. Failed, invalid, cancelled,
+unsupported, incomplete, and outcome-unknown attempts never become numeric
+zeroes. Unknown outcomes are not classified as failed; missing, invalid,
+unsupported, partial, non-finite, or plan-inconsistent metric values are
+excluded with a reason. A valid metric from one metric-specific slice may be
+eligible even when another metric for that trial is not.
+
+Pairwise comparability reuses `assess_metric_comparability` and extends its
+metadata with translation unit, evaluation configuration, and exact prediction,
+ground-truth, and matched-frame IDs. Missing comparison evidence is reported as
+insufficient provenance. Mismatches in identity, version, metric settings,
+units, scale, alignment, coordinate/pose semantics, correspondence, dataset
+revision, evaluation configuration, or coverage prevent pooling. Groups retain
+the comparison basis, exact trial sources, models/adapters, run IDs, artifacts,
+and provenance. Distinct model identities are preserved as the comparison
+dimension rather than being silently normalized.
+
+Statistics use deterministic trial-ID ordering and `math.fsum`. Quantiles use
+the Type-7 linear convention at configured probabilities. Standard deviation
+is population standard deviation ($ddof=0$); one value has zero deviation and
+empty groups have no numeric statistics. Counts, mean, median, minimum,
+maximum, standard deviation, and requested quantiles are reported per output
+key and unit. Metric direction is `unknown` because existing metric
+capabilities do not declare direction. Confidence intervals and statistical
+significance are not claimed.
+
+Acceptance criteria are evaluated separately from aggregation status. Outcomes
+are passed, failed, indeterminate, not applicable, or not supported, with the
+original rule and evidence retained. Missing or unresolved evidence cannot
+pass; an unknown/incomplete trial makes a criterion indeterminate when it
+could change the decision. Metric thresholds use the configured aggregate
+mean and exact units without conversion. Geometry, scale, and calibration use
+persisted reconstruction metadata and explicit input references. The aggregate
+can therefore be complete or partial while acceptance independently fails or
+remains indeterminate.
+
+Application state schema 7 adds immutable `benchmark_aggregates` rows in an
+additive transaction. Results pin the plan and definition digest, aggregation
+version/configuration, selected trial IDs, eligibility/exclusions, groups,
+comparability decisions, statistics, criterion outcomes, provenance, creation
+time, and separate canonical payload/result digests. Retrieval revalidates the
+stored payload and exact plan/trial/run/report/artifact identities. Repeating
+the same identity and content is idempotent; conflicting content is rejected.
+Aggregation never mutates trial, reconstruction, evaluation, plan, or
+definition records.
+
+Current limits: aggregation requires persisted exact frame correspondence and
+fully declared metric output keys/units for eligible values. The evaluation
+contract does not expose a general metric-direction declaration, so direction
+remains unknown. Only descriptive statistics and the existing typed acceptance
+rules are supported; inferential statistics, API/frontend, and forced
+cross-group ranking are deferred.
 
 ## 2. Proposed evaluation architecture
 

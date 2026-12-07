@@ -43,7 +43,29 @@ Existing user changes are preserved; no commit is created.
 | Phase 6 IMU fusion | Blocked on calibrated real data | The current metadata and synchronization APIs exist, but no calibrated real flight dataset or sensor noise/bias model is available. Implementing fusion without it would fabricate correctness. |
 | Phase 7 edge optimization | Blocked on a verified target | CPU remains the guaranteed baseline. GPU/ROCm/CUDA/TensorRT and edge optimization are not approved or verified on a deployment target. |
 | Phase 8 spatial mapping | Deferred | The roadmap requires mature map and uncertainty contracts; no map persistence or verified depth stream exists. |
-| Phase 9 research platform completion | Partial / dependent | Dataset and benchmark workflow is functional; model/experiment managers, reconstruction artifacts, and benchmark integration depend on blocked phases above. |
+| Phase 9 research platform completion | Partial / dependent | Dataset and benchmark trial aggregation are implemented; model/experiment managers, statistical significance, APIs, and integrations depend on blocked phases above. |
+
+## Phase 3.9A platform audit and proposed roadmap
+
+The audit in [PLATFORM_ARCHITECTURE_AUDIT.md](PLATFORM_ARCHITECTURE_AUDIT.md)
+identifies revision-scoped observation resolution, reconstruction result
+generality, planned-versus-actual adapter/model identity verification, artifact
+path hardening, and complete immutable aggregate input snapshots as the next
+high-priority architecture work. This audit phase changes documentation only.
+
+| Proposed phase | Focus | Exit evidence |
+| --- | --- | --- |
+| 3.9B | Bind observations and evaluation sources to exact dataset imports | Mixed/stale revision selection is rejected; old catalog data remains readable. |
+| 3.9C | Generalize reconstruction input/result envelopes and verify actual adapter/model identity | Synthetic two-view compatibility plus pose-only and N-image contract tests pass without weakening coordinates or scale. |
+| 3.9D | Harden artifact path containment, atomic promotion, and cleanup | Symlink/traversal/concurrent-write/failure tests prove no outside-root writes or deletion of shared references. |
+| 3.9E | Persist full aggregate input snapshots and detect provenance conflicts | Historical aggregate digests remain independently verifiable after trial transitions; conflicting provenance cannot pass. |
+| 3.9F | Version metric direction/units, coverage protocol, and evaluation correspondence integrity | Legacy metrics load with explicit unknown direction; incompatible protocols never group. |
+| 3.10A/3.10B | Add evaluation/benchmark APIs, deployment authorization design, then frontend workflows | End-to-end user tests cover definition through aggregate retrieval and preserve exclusions/evidence. |
+| 3.11 | Establish synthetic scalability and concurrency envelopes | Reproducible bounded-memory, latency, and SQLite contention reports; no real-world accuracy claims. |
+
+Saru remains a separate project. Any future integration requires a versioned
+external adapter and current Saru-side acceptance evidence; repository merging
+and convention changes are not part of this roadmap.
 
 ## Operating constraints
 
@@ -79,7 +101,50 @@ identity/capability/input metadata, and existing metric capabilities without
 executing adapters or metrics. It validates typed overrides, requirements,
 provenance, and acceptance criteria, then produces deterministic plans with
 VALID, VALID_WITH_WARNINGS, INVALID, or NOT_SUPPORTED status. Execution,
-evaluation, statistical aggregation, and benchmark APIs remain deferred.
+statistical aggregation, and benchmark APIs were deferred to follow-on work;
+Phase 3.8C now supplies shared-service trial execution and evaluation capture.
+
+## Phase 3.8C benchmark trial execution and result capture
+
+Application state schema 6 adds an additive SQLite benchmark-trial table with
+canonical JSON, exact plan/definition references, source selection, lifecycle
+timestamps, stage run references, diagnostics, artifacts, and provenance.
+Materialization is deterministic by plan digest and variant and duplicate
+creation is rejected. Execution delegates to the existing reconstruction and
+evaluation services; it does not add algorithms or metric mathematics. A
+required evaluation failure prevents trial success, while definitions that do
+not require evaluation may produce an explicit reconstruction-only trial.
+
+Terminal trials are immutable and failed attempts are not silently retried.
+Recovery leaves PENDING trials recoverable and marks RUNNING trials
+`outcome_unknown`; it never reruns an interrupted attempt or claims exactly-once
+execution/crash atomicity. Aggregate reporting, APIs, and frontend work were
+deferred to Phase 3.8D and beyond.
+
+## Phase 3.8D benchmark aggregation and scientific comparison
+
+Application state schema 7 adds immutable aggregate records without modifying
+trial or source-run history. The aggregation service consumes stored evaluation
+reports and reconstruction metadata only. It records every trial's eligibility
+and every metric's separate eligibility; partial, missing, invalid, unsupported,
+non-finite, and outcome-unknown results are never converted to numeric defaults.
+
+Comparable groups require matching metric/version/configuration, output units,
+scale/alignment, coordinate and pose semantics, correspondence policy,
+dataset revision, evaluation configuration, and frame coverage. Missing
+comparison provenance creates an explicit insufficient-provenance group.
+Statistics are count, mean, median, min/max, population standard deviation
+(`ddof=0`), and configured Type-7 linear quantiles. Empty groups have no values;
+one observation has zero standard deviation. Metric direction is retained as
+unknown because existing metric capabilities do not declare it. Confidence
+intervals and statistical significance are not inferred.
+
+Acceptance outcomes are separate from aggregation success and retain each typed
+criterion and evidence. Missing or unresolved evidence is indeterminate rather
+than a pass; metric threshold rules use the aggregate mean with no unit
+conversion. SQLite verifies immutable canonical payloads and exact plan/trial/
+run/report references. Benchmark API/frontend, ranking, and inferential
+statistics remain deferred.
 
 ## Phase 3.8A model-independent benchmark architecture and contracts
 
@@ -91,8 +156,8 @@ reconstruction and evaluation runs instead of copying their payloads. Pairwise
 metric comparability checks metric/version/configuration, units, scale,
 alignment, coordinate/pose semantics, correspondence policy, and dataset
 revision. Missing, invalid, unsupported, and partial observations remain
-explicit. Execution, aggregation, persistence, APIs, and frontend work remain
-deferred.
+explicit. Execution and trial persistence were implemented in Phase 3.8C;
+statistical aggregation, APIs, and frontend work remain deferred.
 
 ## Phase 3.7D evaluation orchestration and persistence
 

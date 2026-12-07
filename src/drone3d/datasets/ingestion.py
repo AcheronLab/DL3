@@ -98,6 +98,17 @@ def import_package(store: DatasetStore, dataset_id: str, package_root: Path) -> 
             if prior_import is not None:
                 if prior_import["observation_count"] != len(prepared):
                     raise DatasetError("prior import observation count does not match its manifest")
+                membership = connection.execute(
+                    "SELECT kind, observation_id FROM import_observations "
+                    "WHERE dataset_id=? AND import_id=? ORDER BY kind, observation_id",
+                    (dataset_id, import_id),
+                ).fetchall()
+                if membership and {
+                    (row["kind"], row["observation_id"]) for row in membership
+                } != {
+                    (item.kind.value, item.observation_id) for item in prepared
+                }:
+                    raise DatasetError("prior import membership does not match its manifest")
                 verified_payloads: set[str] = set()
                 for observation in prepared:
                     expected_sha256 = payload_by_observation[
@@ -227,6 +238,14 @@ def import_package(store: DatasetStore, dataset_id: str, package_root: Path) -> 
                     len(added_payloads),
                     source_json,
                     store._encode_datetime(store._utc_now()),
+                ),
+            )
+            connection.executemany(
+                "INSERT INTO import_observations (dataset_id, import_id, kind, observation_id) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    (dataset_id, import_id, item.kind.value, item.observation_id)
+                    for item in prepared
                 ),
             )
             current = store._row_to_dataset(store._select_dataset(connection, dataset_id))
